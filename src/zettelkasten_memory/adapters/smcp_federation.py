@@ -13,6 +13,9 @@ rixi's, but a memory server only needs the receiver path:
     transcript,
   * AES-256-GCM session encryption with the ``session_id`` bound as AAD,
   * RS256 federation client-token verification (issuer/audience pinned).
+  * delegation chains (spec §6): one signed link per hop, each only narrowing
+    permissions, tools, hop budget and lifetime; the receiver verifies the chain
+    and runs the task inside the narrowed scope.
 
 The cross-language contract is ``smcp/tests/federation_conformance_vectors.json``;
 ``agent/tests/test_smcp_federation.py`` asserts byte-for-byte agreement with it.
@@ -29,6 +32,7 @@ import json
 import secrets
 import time
 import uuid
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 from cryptography.exceptions import InvalidSignature
@@ -193,6 +197,342 @@ def verify_rs256_token(public_key_pem, token: str, issuer: str = FEDERATION_ISSU
     )
 
 
+MAX_PROOF_LIFETIME = 900.0      # seconds from now a proof may still be valid (senders use 300)
+
+
+def task_hashes(task) -> set:
+    """The hashes a proof may carry for `task`: SHA-256 over its JSON with sorted keys, in the
+    spaced form Python writes and the compact form other implementations write."""
+    return {hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest(),
+            hashlib.sha256(json.dumps(task, sort_keys=True,
+                                      separators=(",", ":")).encode()).hexdigest()}
+
+
+# ───────────────────────── delegation chains (SMCP A2A spec §6) ────────────
+# A forwarded request carries one signed link per hop; each link can only narrow what the next
+# agent may do (permissions, tools, hop budget, lifetime). Byte-compatible with SMCP's
+# ``smcp_federated_auth.py`` (conformance vectors under ``delegation``).
+DELEGATION_LINK_TYPE = "smcp-delegation"   # domain separation from forwarding proofs
+DELEGATION_LINK_VERSION = 1
+DEFAULT_DELEGATION_DEPTH = 3     # hop budget when the client token sets no max_delegation_depth
+MAX_DELEGATION_DEPTH = 8         # hard ceiling, whatever the token asks for
+DELEGATION_CLOCK_SKEW = 60.0     # seconds a link's issued_at may lie in the future
+SCOPE_KEYS = frozenset({"permissions", "tools"})
+
+
+def _canonical_json(obj) -> str:
+    """Sorted keys, compact separators — the signing form used across SMCP."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def root_parent_hash(client_jwt: str) -> str:
+    """The ``parent`` of a chain's first link: it binds the chain to one client token."""
+    return hashlib.sha256(client_jwt.encode()).hexdigest()
+
+
+def link_hash(signed_link: dict) -> str:
+    """Hash of a signed link (``{link, signature, sig_alg}``): the next link's ``parent`` and a
+    proof's ``chain_tip``. Covers the signature, so a link cannot be re-signed under another key
+    and keep its place in the chain."""
+    return hashlib.sha256(_canonical_json(signed_link).encode()).hexdigest()
+
+
+def permission_covers(granted: str, requested: str) -> bool:
+    """True when ``granted`` includes everything ``requested`` names. A trailing ``*`` is a
+    prefix wildcard (``task:*`` covers ``task:storage``); a wildcard is never covered by a
+    narrower grant (``task:storage`` does not cover ``task:*``)."""
+    if granted == requested:
+        return True
+    if not granted.endswith("*"):
+        return False
+    prefix = granted[:-1]
+    req = requested[:-1] if requested.endswith("*") else requested
+    return req.startswith(prefix)
+
+
+def _covered_by(requested: list, granted: list) -> list:
+    return [r for r in requested if not any(permission_covers(g, r) for g in granted)]
+
+
+def _validate_scope(scope: Any) -> dict:
+    if not isinstance(scope, dict):
+        raise ValueError("delegation scope must be an object")
+    unknown = set(scope) - SCOPE_KEYS
+    if unknown:
+        # Fail closed: a dimension this node does not understand cannot be enforced.
+        raise ValueError(f"unknown delegation scope keys: {sorted(unknown)}")
+    if "permissions" not in scope:
+        raise ValueError("delegation scope must list permissions")
+    for key in SCOPE_KEYS & set(scope):
+        value = scope[key]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"delegation scope {key!r} must be a list of strings")
+    return scope
+
+
+def narrow_scope(parent: dict, requested: Optional[dict]) -> dict:
+    """The scope a link may carry under ``parent``: ``requested`` if it is no wider, ``parent``
+    itself when nothing is requested. Raises PermissionError on widening. ``tools`` absent means
+    no restriction at that level; once a parent lists tools a child may only list a subset (and
+    omitting the key inherits the parent's list)."""
+    if requested is None:
+        return {k: list(v) for k, v in parent.items()}
+    _validate_scope(requested)
+    wider = _covered_by(requested["permissions"], parent.get("permissions", []))
+    if wider:
+        raise PermissionError(f"delegation would widen permissions: {wider}")
+    narrowed: dict = {"permissions": list(requested["permissions"])}
+    parent_tools = parent.get("tools")
+    if "tools" in requested:
+        if parent_tools is not None:
+            extra = _covered_by(requested["tools"], parent_tools)
+            if extra:
+                raise PermissionError(f"delegation would widen tools: {extra}")
+        narrowed["tools"] = list(requested["tools"])
+    elif parent_tools is not None:
+        narrowed["tools"] = list(parent_tools)
+    return narrowed
+
+
+def node_allowed(patterns: list, node_id: str) -> bool:
+    """``forwarding_allowed`` matching: exact ids or a trailing-``*`` prefix."""
+    for pattern in patterns or []:
+        if pattern.endswith("*"):
+            if node_id.startswith(pattern[:-1]):
+                return True
+        elif pattern == node_id:
+            return True
+    return False
+
+
+@dataclass
+class DelegationContext:
+    """The security context a node holds for a forwarded request: the client, the effective
+    (narrowed) scope, the verified chain that produced it, and what is left of the hop budget and
+    lifetime. Pass it to ``forward_request`` to delegate further — it can only get narrower."""
+    client_jwt: str
+    user: str
+    scope: dict
+    chain: list
+    remaining_depth: int
+    expires_at: float
+    forwarding_allowed: list = field(default_factory=list)
+    # The node the client token was handed to (``origin_node`` claim): only it may start a chain.
+    origin: Optional[str] = None
+
+    @property
+    def holder(self) -> Optional[str]:
+        """The node this context was delegated to (None for a root context)."""
+        return self.chain[-1]["link"]["delegatee"] if self.chain else None
+
+    @property
+    def path(self) -> list:
+        """The verified delegation path, client side first."""
+        if not self.chain:
+            return []
+        return [l["link"]["delegator"] for l in self.chain] + [self.chain[-1]["link"]["delegatee"]]
+
+    def allows(self, permission: str) -> bool:
+        return any(permission_covers(g, permission) for g in self.scope.get("permissions", []))
+
+    def allows_tool(self, tool: str) -> bool:
+        tools = self.scope.get("tools")
+        return tools is None or any(permission_covers(t, tool) for t in tools)
+
+    def summary(self) -> dict:
+        """What a tool handler needs to know (no token, no signatures)."""
+        return {"user": self.user, "scope": {k: list(v) for k, v in self.scope.items()},
+                "path": self.path, "remaining_depth": self.remaining_depth,
+                "expires_at": self.expires_at}
+
+
+def token_claims_unverified(client_jwt: str) -> dict:
+    """The claims of a client token WITHOUT checking its signature — only for a sender building
+    its own context (the receiver verifies) or a receiver with no issuer key configured."""
+    try:
+        import jwt
+        claims = jwt.decode(client_jwt, options={"verify_signature": False})
+        return claims if isinstance(claims, dict) else {}
+    except Exception:  # noqa: BLE001 — not a JWT: no claims
+        return {}
+
+
+def _token_depth(claims: dict) -> int:
+    depth = claims.get("max_delegation_depth", DEFAULT_DELEGATION_DEPTH)
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        raise ValueError("client token max_delegation_depth must be a non-negative integer")
+    return min(depth, MAX_DELEGATION_DEPTH)
+
+
+def root_context(client_jwt: str, claims: dict) -> DelegationContext:
+    """The full security context a client token grants, before any delegation."""
+    if not isinstance(claims.get("permissions"), list) or "exp" not in claims:
+        raise ValueError("client token must carry permissions and exp")
+    scope: dict = {"permissions": list(claims["permissions"])}
+    if "tools" in claims:
+        scope["tools"] = list(claims["tools"])
+    _validate_scope(scope)
+    return DelegationContext(
+        client_jwt=client_jwt, user=claims.get("user", "unknown"), scope=scope, chain=[],
+        remaining_depth=_token_depth(claims), expires_at=float(claims["exp"]),
+        forwarding_allowed=list(claims.get("forwarding_allowed", [])),
+        origin=claims.get("origin_node") or None)
+
+
+def extend_context(context: DelegationContext, signed_link: dict) -> DelegationContext:
+    """The context ``signed_link`` hands to its delegatee."""
+    link = signed_link["link"]
+    return DelegationContext(
+        client_jwt=context.client_jwt, user=context.user, scope=link["scope"],
+        chain=context.chain + [signed_link], remaining_depth=link["depth"],
+        expires_at=float(link["expires_at"]), forwarding_allowed=context.forwarding_allowed,
+        origin=context.origin)
+
+
+def _sign(canonical: str, hmac_secret: Optional[str], private_key_pem) -> tuple:
+    """This node's proof key: PS256 with a private key, else the shared-secret HMAC."""
+    if private_key_pem is not None:
+        return sign_ps256_proof(private_key_pem, canonical), "PS256"
+    if hmac_secret is None:
+        raise ValueError("signing needs hmac_secret or private_key_pem")
+    return hmac_sign_proof(hmac_secret, canonical), "HS256"
+
+
+def delegate(context: DelegationContext, node_id: str, target_node: str, *,
+             scope: Optional[dict] = None, ttl: Optional[float] = None,
+             hmac_secret: Optional[str] = None, private_key_pem=None,
+             now: Optional[float] = None) -> dict:
+    """Sign one delegation link from ``node_id`` to ``target_node``. ``scope`` must be no wider
+    than the context's (None keeps it); ``ttl`` can only shorten the lifetime. The link spends
+    one hop of the budget. Raises PermissionError when this node does not hold the context or
+    would widen it."""
+    holder = context.holder
+    if holder is not None and holder != node_id:
+        raise PermissionError(f"node {node_id!r} does not hold this context (delegated to {holder!r})")
+    if not node_allowed(context.forwarding_allowed, node_id):
+        raise PermissionError(f"client token does not allow {node_id!r} to forward")
+    if not context.chain and context.origin and context.origin != node_id:
+        # Every hop holds the client token; without this, any allowed forwarder could restart
+        # from its full scope and undo the narrowing upstream.
+        raise PermissionError(
+            f"only the token's origin node {context.origin!r} can start a delegation chain")
+    if target_node == node_id or target_node in context.path:
+        raise PermissionError(f"delegation to {target_node!r} would form a loop")
+    if context.remaining_depth < 1:
+        raise PermissionError("delegation budget exhausted (max_delegation_depth reached)")
+    now = time.time() if now is None else now
+    if context.expires_at <= now:
+        raise PermissionError("delegation context has expired")
+    expires_at = context.expires_at if ttl is None else min(context.expires_at, now + ttl)
+    link = {
+        "typ": DELEGATION_LINK_TYPE,
+        "v": DELEGATION_LINK_VERSION,
+        "parent": link_hash(context.chain[-1]) if context.chain else root_parent_hash(context.client_jwt),
+        "delegator": node_id,
+        "delegatee": target_node,
+        "scope": narrow_scope(context.scope, scope),
+        "depth": context.remaining_depth - 1,
+        "issued_at": now,
+        "expires_at": expires_at,
+    }
+    signature, sig_alg = _sign(_canonical_json(link), hmac_secret, private_key_pem)
+    return {"link": link, "signature": signature, "sig_alg": sig_alg}
+
+
+def verify_delegation_chain(validator: "ProofValidator", client_jwt: str, claims: dict,
+                            chain: list, from_node: str,
+                            now: Optional[float] = None) -> DelegationContext:
+    """Verify a delegation chain presented to ``validator.node_id`` and return the narrowed
+    context it grants. Raises ValueError on any break. Checked link by link: the signature (with
+    the validator's algorithm pinning), the hash link to the parent (the first link's parent is
+    the client token), that the delegator is the previous delegatee and is allowed to forward by
+    the token, that scope only narrows, that the hop budget strictly decreases, that the lifetime
+    only shortens and has not run out, and that no node appears twice. The last link must be
+    from ``from_node`` (the authenticated sender) to this node."""
+    now = time.time() if now is None else now
+    context = root_context(client_jwt, claims)
+    if not isinstance(chain, list) or not chain:
+        raise ValueError("delegation chain must be a non-empty list")
+    if len(chain) > MAX_DELEGATION_DEPTH:
+        raise ValueError("delegation chain is longer than the protocol allows")
+    first = chain[0].get("link") if isinstance(chain[0], dict) else None
+    if context.origin and (not isinstance(first, dict) or first.get("delegator") != context.origin):
+        raise ValueError(f"delegation chain must start at the token's origin node {context.origin!r}")
+
+    seen: set = set()
+    for i, signed in enumerate(chain):
+        try:
+            link = signed["link"]
+            signature = signed["signature"]
+            sig_alg = signed.get("sig_alg", "HS256")
+        except (KeyError, TypeError, AttributeError):
+            raise ValueError(f"delegation link {i} is malformed")
+        if not isinstance(link, dict):
+            raise ValueError(f"delegation link {i} is malformed")
+        if link.get("typ") != DELEGATION_LINK_TYPE or link.get("v") != DELEGATION_LINK_VERSION:
+            raise ValueError(f"delegation link {i} has an unknown type or version")
+        delegator, delegatee = link.get("delegator"), link.get("delegatee")
+        if not isinstance(delegator, str) or not isinstance(delegatee, str) or not delegator or not delegatee:
+            raise ValueError(f"delegation link {i} must name delegator and delegatee")
+        validator.check_signature(_canonical_json(link), signature, sig_alg, delegator,
+                                  what=f"delegation link {i}")
+        expected_parent = link_hash(chain[i - 1]) if i else root_parent_hash(client_jwt)
+        if link.get("parent") != expected_parent:
+            raise ValueError(f"delegation link {i} is not chained to its parent")
+        if i and delegator != chain[i - 1]["link"]["delegatee"]:
+            raise ValueError(f"delegation link {i} is not from the previous delegatee")
+        if not node_allowed(context.forwarding_allowed, delegator):
+            raise ValueError(f"client token does not allow {delegator!r} to forward")
+        if i == 0:
+            seen.add(delegator)
+        if delegatee in seen:
+            raise ValueError(f"delegation chain loops at link {i}")
+        seen.add(delegatee)
+        depth = link.get("depth")
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0 \
+                or depth > context.remaining_depth - 1:
+            raise ValueError(f"delegation link {i} does not spend the hop budget")
+        if not isinstance(link.get("scope"), dict):
+            raise ValueError(f"delegation link {i} must carry a scope")
+        try:
+            scope = narrow_scope(context.scope, link["scope"])
+        except (PermissionError, ValueError) as e:
+            raise ValueError(f"delegation link {i} scope: {e}")
+        if scope != link["scope"]:
+            # A link that omits `tools` under a parent that lists them inherits them; the signed
+            # scope must say what it grants.
+            raise ValueError(f"delegation link {i} scope must state inherited restrictions")
+        expires_at, issued_at = link.get("expires_at"), link.get("issued_at")
+        if isinstance(expires_at, bool) or isinstance(issued_at, bool) or \
+                not isinstance(expires_at, (int, float)) or not isinstance(issued_at, (int, float)):
+            raise ValueError(f"delegation link {i} must carry issued_at and expires_at")
+        if expires_at > context.expires_at:
+            raise ValueError(f"delegation link {i} outlives its parent")
+        if expires_at <= now:
+            raise ValueError(f"delegation link {i} has expired")
+        if issued_at > now + DELEGATION_CLOCK_SKEW:
+            raise ValueError(f"delegation link {i} is issued in the future")
+        context = extend_context(context, signed)
+
+    last = chain[-1]["link"]
+    if last["delegatee"] != validator.node_id:
+        raise ValueError(f"delegation chain ends at {last['delegatee']!r}, not this node")
+    if last["delegator"] != from_node:
+        raise ValueError(f"delegation chain's last delegator {last['delegator']!r} is not the sender {from_node!r}")
+    return context
+
+
+def authorize_task(context: DelegationContext, task: dict) -> None:
+    """A forwarded task runs only inside its context: ``task:<type>`` must be a granted
+    permission, and a task that names a ``tool`` must be inside the tool restriction."""
+    required = f"task:{task.get('type', 'unknown')}"
+    if not context.allows(required):
+        raise PermissionError(f"delegated context lacks permission: {required}")
+    tool = task.get("tool")
+    if tool is not None and not context.allows_tool(str(tool)):
+        raise PermissionError(f"delegated context does not allow tool: {tool}")
+
+
 # ───────────────────────── stateful proof validator ────────────────────────
 class ProofValidator:
     """Stateful forwarding-proof verifier — the counterpart to SMCP's
@@ -201,16 +541,41 @@ class ProofValidator:
     bound to this node, ``from_node == forwarded_by``, expiry, and single-use
     nonces."""
 
-    def __init__(self, node_id: str, hmac_secret: str, strict_asymmetric: bool = False) -> None:
+    def __init__(self, node_id: str, hmac_secret: str, strict_asymmetric: bool = False,
+                 seen_nonces: Optional[dict] = None) -> None:
         self.node_id = node_id
         self.hmac_secret = hmac_secret
         self.strict_asymmetric = strict_asymmetric
         self.peer_public_keys: dict[str, Any] = {}   # node_id -> PEM (str/bytes)
-        self._seen_nonces: dict[str, float] = {}
+        # nonce -> when its proof expires. Pass one dict to every validator of a server, so a
+        # proof used on one connection is used up on all of them.
+        self._seen_nonces: dict[str, float] = seen_nonces if seen_nonces is not None else {}
         self._max_nonces = 100_000
 
     def register_peer_public_key(self, node_id: str, pem) -> None:
         self.peer_public_keys[node_id] = pem
+
+    def check_signature(self, canonical: str, signature: str, sig_alg: str, signer: str,
+                        what: str = "proof") -> None:
+        """A signature by ``signer`` over ``canonical``, with algorithm pinning (a strict node
+        accepts only PS256; a signer with a registered key must use PS256). Used for forwarding
+        proofs and delegation links alike. Raises ValueError."""
+        if self.strict_asymmetric and sig_alg != "PS256":
+            raise ValueError(f"this node requires PS256 {what}s" if what == "proof"
+                             else f"{what}: this node requires PS256")
+        if signer in self.peer_public_keys and sig_alg != "PS256":
+            raise ValueError(f"signer {signer!r} has a registered key; PS256 required")
+        if sig_alg == "PS256":
+            pem = self.peer_public_keys.get(signer)
+            if pem is None:
+                raise ValueError(f"no registered public key for signer {signer!r}")
+            if not isinstance(signature, str) or not verify_ps256_proof(pem, canonical, signature):
+                raise ValueError(f"invalid {what} signature")
+        elif sig_alg == "HS256":
+            if not isinstance(signature, str) or not hmac_verify_proof(self.hmac_secret, canonical, signature):
+                raise ValueError(f"invalid {what} signature")
+        else:
+            raise ValueError(f"unsupported {what} signature algorithm {sig_alg!r}")
 
     def verify(self, signed: dict, from_node: str, now: Optional[float] = None) -> dict:
         """Verify a signed proof ``{proof, signature, sig_alg}``; return the proof
@@ -223,22 +588,8 @@ class ProofValidator:
         signer = proof.get("forwarded_by", "")
         canonical = canonical_proof(proof)
 
-        # Algorithm pinning.
-        if self.strict_asymmetric and sig_alg != "PS256":
-            raise ValueError("this node requires PS256 proofs")
-        if signer in self.peer_public_keys and sig_alg != "PS256":
-            raise ValueError(f"signer {signer!r} has a registered key; PS256 required")
-
-        # Signature.
-        if sig_alg == "PS256":
-            pem = self.peer_public_keys.get(signer)
-            if pem is None:
-                raise ValueError(f"no registered public key for signer {signer!r}")
-            if not verify_ps256_proof(pem, canonical, signature):
-                raise ValueError("invalid proof signature")
-        else:
-            if not hmac_verify_proof(self.hmac_secret, canonical, signature):
-                raise ValueError("invalid proof signature")
+        # Algorithm pinning + signature.
+        self.check_signature(canonical, signature, sig_alg, signer)
 
         # Target binding: non-empty and == self.
         target = proof.get("forwarded_to", "")
@@ -247,16 +598,24 @@ class ProofValidator:
         # Transport sender must match the signature-verified signer.
         if from_node != signer:
             raise ValueError(f"from_node {from_node!r} != forwarded_by {signer!r}")
-        # Expiry.
-        if float(proof.get("expires_at", 0)) < now:
+        # Expiry — and not further off than a proof has reason to be: the signer picks it, and
+        # the nonce has to be remembered until then.
+        expires_at = float(proof.get("expires_at", 0))
+        if expires_at < now:
             raise ValueError("proof expired")
-        # Replay: single-use nonce.
+        if expires_at - now > MAX_PROOF_LIFETIME:
+            raise ValueError("proof expires too far in the future")
+        # Replay: single-use nonce, remembered until its proof has expired (never forgotten
+        # while the proof could still be used).
         nonce = proof.get("nonce", "")
         if not nonce or nonce in self._seen_nonces:
             raise ValueError("nonce replay or missing")
         if len(self._seen_nonces) >= self._max_nonces:
-            self._seen_nonces.clear()
-        self._seen_nonces[nonce] = now
+            for old in [n for n, until in self._seen_nonces.items() if until < now]:
+                del self._seen_nonces[old]
+            if len(self._seen_nonces) >= self._max_nonces:
+                raise ValueError("too many proofs in flight")
+        self._seen_nonces[nonce] = expires_at
         return proof
 
 
@@ -272,10 +631,16 @@ class FederationReceiver:
 
     def __init__(self, node_id: str, hmac_secret: str, *, issuer_pem=None,
                  strict_asymmetric: bool = False,
-                 dispatch: Optional[Callable[[dict, Optional[str], dict], Any]] = None) -> None:
+                 dispatch: Optional[Callable[[dict, Optional[str], dict], Any]] = None,
+                 seen_nonces: Optional[dict] = None,
+                 require_delegation_chain: bool = False) -> None:
         self.node_id = node_id
         self.issuer_pem = issuer_pem
-        self.validator = ProofValidator(node_id, hmac_secret, strict_asymmetric)
+        # Refuse forwarded requests without a delegation chain (spec §6). Off by default, so an
+        # older peer that forwards without one still interoperates under the token's own scope.
+        self.require_delegation_chain = require_delegation_chain
+        self.validator = ProofValidator(node_id, hmac_secret, strict_asymmetric,
+                                        seen_nonces=seen_nonces)
         self.sessions: dict[str, bytes] = {}   # from_node -> session key
         # Optional hook to run the forwarded task against this node's real tools.
         # dispatch(task, client_user, forwarding_metadata) -> result (sync). When
@@ -321,34 +686,90 @@ class FederationReceiver:
         # Forwarding proof: signature/pinning, target + from_node binding, expiry,
         # single-use nonce (the validator's cache persists for this connection).
         proof = self.validator.verify(request["auth_proof"], from_node, now=now)
+        # The proof is for one task: the one whose hash it carries. Without this check, a proof
+        # signed for a harmless task would carry any other.
+        if not isinstance(request.get("task"), dict) or \
+                proof.get("task_hash") not in task_hashes(request["task"]):
+            raise ValueError("proof is not for this task (task_hash mismatch)")
 
         # Forwarded client token (RS256), when an issuer key is configured.
+        client_jwt = proof.get("client_jwt", "")
         client_user = None
+        claims = None
         if self.issuer_pem:
-            claims = verify_rs256_token(self.issuer_pem, proof.get("client_jwt", ""))
+            claims = verify_rs256_token(self.issuer_pem, client_jwt)
             client_user = claims.get("user")
 
-        task = request.get("task", {}) if isinstance(request.get("task"), dict) else {}
+        # The security context (spec §6): the narrowed scope the delegation chain grants, never
+        # the raw client token. The proof commits to the chain tip, so a chain cannot be swapped
+        # under a valid proof.
+        context = self._context(request, proof, client_jwt, claims, from_node, now)
+
+        task = request["task"]
+        if context is not None:
+            authorize_task(context, task)
         metadata = request.get("forwarding_metadata", {})
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        if context is not None:
+            metadata["delegation"] = context.summary()
+            # To delegate a sub-task further: forward_request(..., context=metadata["delegation_context"])
+            metadata["delegation_context"] = context
         if self._dispatch is not None:
             return self._dispatch(task, client_user, metadata)
 
         now2 = time.time() if now is None else now
-        return {
+        out = {
             "status": "success",
             "processed_by": self.node_id,
             "processed_at": float(now2),
             "task_type": task.get("type"),
             "client": client_user,
         }
+        if context is not None:
+            out["scope"] = context.scope
+            out["forwarding_chain"] = context.path if context.chain else [from_node, self.node_id]
+        return out
+
+    def _context(self, request: dict, proof: dict, client_jwt: str, claims: Optional[dict],
+                 from_node: str, now: Optional[float]) -> Optional[DelegationContext]:
+        """The context a forwarded request runs in, or None when nothing can be checked (an older
+        peer without a chain, and no issuer key to read the token's own scope with)."""
+        chain = request.get("delegation_chain")
+        tip = proof.get("chain_tip", "")
+        if chain is not None:
+            if not tip:
+                raise ValueError("delegation chain sent without a chain_tip in the proof")
+            if not isinstance(chain, list) or not chain or not isinstance(chain[-1], dict) \
+                    or link_hash(chain[-1]) != tip:
+                raise ValueError("delegation chain does not match the proof's chain_tip")
+            # Without an issuer key the token's own claims are not verified, but every link still
+            # is: the forwarders' narrowing holds, measured from the scope the token states.
+            return verify_delegation_chain(
+                self.validator, client_jwt,
+                claims if claims is not None else token_claims_unverified(client_jwt),
+                chain, from_node, now=now)
+        if tip:
+            raise ValueError("proof names a chain_tip but no delegation chain was sent")
+        if self.require_delegation_chain:
+            raise ValueError("this node requires a delegation chain")
+        if claims is None:
+            return None
+        # Single hop from an older peer: the token's own scope — but only from the node the token
+        # was handed to, when it names one.
+        context = root_context(client_jwt, claims)
+        if context.origin and context.origin != from_node:
+            raise ValueError("a request without a delegation chain must come from the token's "
+                             f"origin node {context.origin!r}")
+        return context
 
 
 # ───────────────────────── sender (client side) ────────────────────────────
 def build_signed_proof(client_jwt: str, task: dict, target_node: str, forwarder_node: str, *,
                        hmac_secret: Optional[str] = None, private_key_pem=None,
-                       now: Optional[float] = None) -> dict:
-    """Build + sign a forwarding proof bound to ``target_node``. Uses PS256 when a
-    private key is given (unforgeable per-node), else the shared-secret HMAC."""
+                       now: Optional[float] = None, chain_tip: str = "") -> dict:
+    """Build + sign a forwarding proof bound to ``target_node`` (and to the tip of the delegation
+    chain sent with it, when there is one). Uses PS256 when a private key is given (unforgeable
+    per-node), else the shared-secret HMAC."""
     now = time.time() if now is None else now
     task_hash = hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
     proof = {
@@ -360,6 +781,9 @@ def build_signed_proof(client_jwt: str, task: dict, target_node: str, forwarder_
         "nonce": str(uuid.uuid4()),
         "expires_at": now + 300,
     }
+    if chain_tip:
+        # Only when a chain travels with the request, so chain-less proofs keep their form.
+        proof["chain_tip"] = chain_tip
     canonical = canonical_proof(proof)
     if private_key_pem is not None:
         return {"proof": proof, "signature": sign_ps256_proof(private_key_pem, canonical), "sig_alg": "PS256"}
@@ -369,28 +793,55 @@ def build_signed_proof(client_jwt: str, task: dict, target_node: str, forwarder_
 
 
 async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, target_node: str,
-                          task: dict, client_jwt: str, *, hmac_secret: Optional[str] = None,
-                          private_key_pem=None) -> Any:
+                          task: dict, client_jwt: Optional[str] = None, *,
+                          hmac_secret: Optional[str] = None, private_key_pem=None,
+                          context: Optional[DelegationContext] = None,
+                          scope: Optional[dict] = None, ttl: Optional[float] = None) -> Any:
     """Sender side of A2A federation over an ``invoke(tool_name, **params)``
     transport (e.g. :meth:`SMCPClient.invoke_tool`). Runs the ECDH key exchange,
-    signs a forwarding proof, GCM-encrypts the request, and calls
-    ``federated_forward`` on the downstream node. Returns the node's result."""
+    signs a delegation link and a forwarding proof, GCM-encrypts the request, and
+    calls ``federated_forward`` on the downstream node. Returns the node's result.
+
+    Start from the client token at the node it was handed to, or pass the ``context`` a
+    forwarded request arrived with (``metadata["delegation_context"]``) to delegate further.
+    ``scope`` narrows what ``target_node`` may do (None keeps the current scope); ``ttl``
+    shortens how long it may. A token without federation claims (permissions, exp) is forwarded
+    without a chain, as older nodes did."""
+    if context is None:
+        if client_jwt is None:
+            raise ValueError("forward_request needs a client_jwt or a delegation context")
+        try:
+            context = root_context(client_jwt, token_claims_unverified(client_jwt))
+        except ValueError:
+            context = None
+    chain: list = []
+    if context is not None:
+        client_jwt = context.client_jwt
+        link = delegate(context, node_id, target_node, scope=scope, ttl=ttl,
+                        hmac_secret=hmac_secret, private_key_pem=private_key_pem)
+        chain = context.chain + [link]
+    elif scope is not None:
+        raise ValueError("narrowing a scope needs a client token with federation claims")
+
     ephemeral, my_pub_hex = initiator_ecdh_start()
     ke = await invoke("federated_key_exchange", peer_node=node_id, peer_pub_hex=my_pub_hex)
     peer_pub_hex = ke["peer_pub_hex"]
     key = initiator_ecdh_finish(ephemeral, peer_pub_hex, node_id, target_node)
 
     signed = build_signed_proof(client_jwt, task, target_node, node_id,
-                                hmac_secret=hmac_secret, private_key_pem=private_key_pem)
+                                hmac_secret=hmac_secret, private_key_pem=private_key_pem,
+                                chain_tip=link_hash(chain[-1]) if chain else "")
     payload = {
         "task": task,
         "auth_proof": signed,
         "forwarding_metadata": {
-            "original_client": None,
-            "forwarding_path": [node_id],
+            "original_client": context.user if context is not None else None,
+            "forwarding_path": [l["link"]["delegator"] for l in chain] if chain else [node_id],
             "task_id": task.get("task_id", str(uuid.uuid4())),
             "timestamp": time.time(),
         },
     }
+    if chain:
+        payload["delegation_chain"] = chain
     enc = encrypt_request(key, session_id_for(node_id, target_node), payload)
     return await invoke("federated_forward", from_node=node_id, encrypted_request=enc)

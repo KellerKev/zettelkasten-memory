@@ -10,6 +10,7 @@ two federation verbs over the real signed/encrypted tool_invoke channel.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -74,7 +75,8 @@ def test_validator_binding_and_replay():
     def signed(target, signer, nonce):
         proof = {
             "client_jwt": "CJWT", "forwarded_by": signer, "forwarded_at": 1700000000.0,
-            "task_hash": "abc", "forwarded_to": target, "nonce": nonce, "expires_at": 4102444800.0,
+            "task_hash": "abc", "forwarded_to": target, "nonce": nonce,
+            "expires_at": time.time() + 300,     # a proof may live at most MAX_PROOF_LIFETIME
         }
         return {"proof": proof, "signature": fed.hmac_sign_proof("sekret", fed.canonical_proof(proof)),
                 "sig_alg": "HS256"}

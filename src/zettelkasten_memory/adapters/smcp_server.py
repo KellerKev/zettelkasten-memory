@@ -157,6 +157,9 @@ class SMCPServerConfig:
     federation_issuer_pem: str = ""        # RS256 client-token issuer PUBLIC key PEM (verify-only)
     federation_peer_keys: dict[str, str] = field(default_factory=dict)  # node_id -> proof PEM
     federation_strict: bool = False        # require ALL proofs to be PS256
+    # Refuse forwarded requests without a signed delegation chain (SMCP spec §6). Off by
+    # default so older peers still interoperate under the client token's own scope.
+    federation_require_chain: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "SMCPServerConfig":
@@ -264,6 +267,7 @@ class SMCPServerConfig:
             federation_issuer_pem=fed_issuer_pem,
             federation_peer_keys=fed_peer_keys,
             federation_strict=_env("FEDERATION_STRICT", env).lower() in ("1", "true", "yes"),
+            federation_require_chain=_env("FEDERATION_REQUIRE_CHAIN", env).lower() in ("1", "true", "yes"),
         )
 
 
@@ -306,11 +310,15 @@ class ZettelSMCPServer:
         # when the server stops, so "what is used most" survives a restart.
         self._reads_dirty = False
         self.read_flush_secs = 30.0
+        # Forwarding-proof nonces, shared by every connection's receiver: a proof used on one
+        # connection is used up on all of them (kept until the proof expires).
+        self._fed_nonces: dict[str, float] = {}
 
     def _new_fed_receiver(self):
-        """Build fresh per-connection federation state (ECDH sessions + proof-
-        nonce cache scoped to one connection, matching malgra's ConnState).
-        Receiver-only: verifies forwarded, token-authorized requests and acks."""
+        """Build fresh per-connection federation state (ECDH sessions scoped to one
+        connection, matching malgra's ConnState; the proof-nonce cache is shared by
+        all connections). Receiver-only: verifies forwarded, token-authorized
+        requests and their delegation chains, and acks with the narrowed scope."""
         from zettelkasten_memory.adapters.smcp_federation import FederationReceiver
 
         receiver = FederationReceiver(
@@ -318,6 +326,8 @@ class ZettelSMCPServer:
             self.config.federation_hmac_secret or self._jwt_secret,
             issuer_pem=self.config.federation_issuer_pem or None,
             strict_asymmetric=self.config.federation_strict,
+            seen_nonces=self._fed_nonces,
+            require_delegation_chain=self.config.federation_require_chain,
         )
         for nid, pem in self.config.federation_peer_keys.items():
             receiver.register_peer_public_key(nid, pem)

@@ -530,6 +530,7 @@ shared channel secret.
 | `ZETTEL_SMCP_FEDERATION_ISSUER_KEY` | RS256 client-token issuer PUBLIC key (PEM path) | — |
 | `ZETTEL_SMCP_FEDERATION_PEER_KEYS` | `node_id=pem_path` pairs (per-node PS256 proof keys) | — |
 | `ZETTEL_SMCP_FEDERATION_STRICT` | require ALL forwarding proofs to be PS256 | off |
+| `ZETTEL_SMCP_FEDERATION_REQUIRE_CHAIN` | refuse forwarded requests without a signed delegation chain | off |
 
 (`SMCP_*` and `SCP_*` prefixes are accepted as fallbacks.)
 
@@ -542,13 +543,19 @@ When `ZETTEL_SMCP_FEDERATION=1`, the memory node becomes an SMCP **federation
 peer**: it accepts `federated_key_exchange` and `federated_forward` (invoked over
 `tool_invoke` per the SMCP A2A spec) so another node can forward a client-authorized
 request carrying the user's identity. Each connection gets its own forward-secret
-P-256 ECDH session (AES-256-GCM, session-id bound as AAD) and single-use proof-nonce
-cache; forwarding proofs are verified as shared-secret HMAC or per-node RSA-PSS
+P-256 ECDH session (AES-256-GCM, session-id bound as AAD); proof nonces are single-use
+across all connections, and a proof only carries the task whose hash it signs; forwarding proofs are verified as shared-secret HMAC or per-node RSA-PSS
 (PS256, with algorithm pinning), and RS256 client tokens are verified when an issuer
 key is configured. The crypto is self-contained in
 [`smcp_federation.py`](src/zettelkasten_memory/adapters/smcp_federation.py) and
 verified byte-for-byte against the shared cross-language conformance vectors (the
 same file malgra's Rust implementation checks against).
+
+Forwarded requests carry a signed **delegation chain** (SMCP spec §6), one link per
+hop, each able only to narrow permissions, tools, the hop budget and the lifetime.
+The node verifies the chain, checks the task against the narrowed scope (`task:<type>`
+and any named `tool`), and acknowledges with that scope and the forwarding path.
+`ZETTEL_SMCP_FEDERATION_REQUIRE_CHAIN=1` refuses peers that forward without a chain.
 
 ### Consuming from an agent
 
