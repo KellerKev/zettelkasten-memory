@@ -160,15 +160,28 @@ class SMCPServerConfig:
     # Refuse forwarded requests without a signed delegation chain (SMCP spec §6). Off by
     # default so older peers still interoperate under the client token's own scope.
     federation_require_chain: bool = False
+    # SMCP 4.0 (SMCP protocol §10): this node's Ed25519 key file (made on first use). Set, 4.0
+    # handshakes are answered next to version 3; v4_only refuses version 3 (then no secret_key).
+    identity_key: str = ""
+    v4_only: bool = False
+    # API key -> client key (hex): that API key is accepted only in a 4.0 session whose client
+    # proved this key (e.g. a gateway's instance key), so the API key alone is of no use.
+    client_keys: dict[str, str] = field(default_factory=dict)
+    require_client_key: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "SMCPServerConfig":
         env = env if env is not None else os.environ
         secret_key = _env("SECRET_KEY", env)
-        if not secret_key:
+        v4_only = _env("V4_ONLY", env).lower() in ("1", "true", "yes")
+        identity_key = _env("IDENTITY_KEY", env)
+        if v4_only and not identity_key:
+            raise SystemExit("ZETTEL_SMCP_V4_ONLY needs ZETTEL_SMCP_IDENTITY_KEY (the server's SMCP 4.0 key)")
+        if not secret_key and not v4_only:
             raise SystemExit(
                 "ZETTEL_SMCP_SECRET_KEY is required (the SMCP channel encrypts "
-                "and authenticates every payload with it)"
+                "and authenticates every payload with it), or ZETTEL_SMCP_V4_ONLY "
+                "with ZETTEL_SMCP_IDENTITY_KEY"
             )
 
         api_keys: dict[str, str] = {}
@@ -206,6 +219,18 @@ class SMCPServerConfig:
                 "secret, which every client holds and could otherwise use to "
                 "forge tokens for another tenant"
             )
+
+        client_keys: dict[str, str] = {}
+        for pair in _env("CLIENT_KEYS", env).split(","):
+            pair = pair.strip()
+            if not pair:
+                continue
+            key, _, ck = pair.rpartition("=")
+            if not key or len(ck) != 64:
+                raise SystemExit("ZETTEL_SMCP_CLIENT_KEYS entries must be api_key=<64 hex> pairs")
+            if key not in api_keys:
+                raise SystemExit("ZETTEL_SMCP_CLIENT_KEYS names a key that is not an API key")
+            client_keys[key] = ck.lower()
 
         delegates = frozenset(k.strip() for k in _env("DELEGATE_KEYS", env).split(",") if k.strip())
         if delegates - set(api_keys):
@@ -268,6 +293,10 @@ class SMCPServerConfig:
             federation_peer_keys=fed_peer_keys,
             federation_strict=_env("FEDERATION_STRICT", env).lower() in ("1", "true", "yes"),
             federation_require_chain=_env("FEDERATION_REQUIRE_CHAIN", env).lower() in ("1", "true", "yes"),
+            identity_key=identity_key,
+            v4_only=v4_only,
+            client_keys=client_keys,
+            require_client_key=_env("REQUIRE_CLIENT_KEY", env).lower() in ("1", "true", "yes"),
         )
 
 
@@ -299,7 +328,15 @@ class ZettelSMCPServer:
             memory.max_zettels = max(memory.max_zettels, 10_000_000)
         self.persist_path = persist_path
         self.encrypt = encrypt
-        self.crypto = SMCPCrypto(config.secret_key, config.kdf_salt)
+        # a 4.0-only server has no shared secret: version 3 keys nobody knows
+        self.crypto = SMCPCrypto(config.secret_key or secrets.token_urlsafe(32), config.kdf_salt)
+        from zettelkasten_memory.adapters import smcp_v4 as _v4
+        self._v4 = _v4
+        self.identity = (_v4.load_or_create_identity(os.path.expanduser(config.identity_key))
+                         if config.identity_key else None)
+        # set only while one SMCP 4.0 message is handled (the handlers are synchronous)
+        self._plain = False
+        self._conn_key: str | None = None
         # Independent of the channel secret by design (see SMCPServerConfig).
         # An explicit secret is stable across restarts/replicas; otherwise a
         # random per-process secret is used (outstanding tokens are invalidated
@@ -336,6 +373,8 @@ class ZettelSMCPServer:
     # -- message handlers ------------------------------------------------
 
     def _reply(self, msg_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._plain:
+            return {"type": msg_type, "payload": payload}    # the 4.0 session seals it
         return make_message(self.crypto, msg_type, payload)
 
     def _error(self, request_id: str, error: str) -> dict[str, Any]:
@@ -382,6 +421,10 @@ class ZettelSMCPServer:
         if namespace is None:
             logger.warning("auth failed for connection")
             return self._error(message["id"], "Authentication failed")
+        required = next((ck for k, ck in self.config.client_keys.items() if _hmac.compare_digest(api_key, k)), None)
+        if required is not None and not (self._plain and self._conn_key == required):
+            logger.warning("auth refused: the API key needs its registered client key (SMCP 4.0)")
+            return self._error(message["id"], "this key must come with its registered client key (SMCP 4.0)")
 
         now = int(time.time())
         token = jwt.encode(
@@ -673,8 +716,52 @@ class ZettelSMCPServer:
         replay_guard = ReplayGuard(ttl=self.config.max_skew) if self.config.max_skew else None
         # Per-connection federation state (ECDH sessions + proof-nonce cache).
         fed = self._new_fed_receiver() if self.config.federation_enabled else None
+        session = None          # SMCP 4.0, once the client asked for it
+        v4 = self._v4
         try:
             async for raw in websocket:
+                if session is not None:
+                    try:
+                        rid, mtype, inner = session.unwrap(_json.loads(raw))
+                        inner = session.verify_client(inner, require=self.config.require_client_key)
+                    except (v4.V4Error, ValueError, TypeError) as exc:
+                        logger.warning("refused SMCP 4.0 message from %s: %s", peer, exc)
+                        await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": str(exc)})))
+                        await websocket.close(code=1008, reason="SMCP 4.0 message refused")
+                        return
+                    if mtype == "handshake":
+                        out = {"type": "error", "payload": {"request_id": rid, "error": "Handshake already complete"}}
+                    else:
+                        self._plain, self._conn_key = True, session.client_key
+                        try:
+                            out = self._handle_message({"id": rid, "type": mtype, "payload": inner}, fed=fed)
+                        except Exception as exc:  # never let one bad frame kill the task
+                            logger.warning("error handling message from %s: %s", peer, exc)
+                            out = {"type": "error", "payload": {"request_id": rid, "error": "internal error"}}
+                        finally:
+                            self._plain, self._conn_key = False, None
+                    await websocket.send(_json.dumps(session.wrap(out["type"], out["payload"])))
+                    continue
+                try:
+                    first = _json.loads(raw)
+                except (ValueError, TypeError):
+                    first = None
+                if v4.is_v4_hello(first):
+                    if self.identity is None:
+                        await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": "This node does not speak SMCP 4.0"})))
+                        continue
+                    try:
+                        answer, session = v4.server_answer(self.identity, self.config.node_id, first.get("payload"))
+                    except v4.V4Error as exc:
+                        await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": f"Handshake refused: {exc}"})))
+                        continue
+                    answer["request_id"] = str(first.get("id") or "")
+                    await websocket.send(_json.dumps(v4.plain_envelope("handshake", answer)))
+                    continue
+                if self.config.v4_only:
+                    await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": "This node requires SMCP 4.0"})))
+                    await websocket.close(code=1008, reason="SMCP 4.0 required")
+                    return
                 try:
                     message = parse_message(
                         self.crypto,
@@ -713,6 +800,9 @@ class ZettelSMCPServer:
                 self.config.port,
                 len(self.config.api_keys),
             )
+            if self.identity is not None:
+                logger.info("SMCP 4.0%s; server key %s", " only" if self.config.v4_only else " + 3",
+                            self._v4.public_hex(self.identity))
             # Run until asked to stop (SIGTERM/SIGINT), then save what reads changed.
             loop = asyncio.get_running_loop()
             stop: asyncio.Future = loop.create_future()

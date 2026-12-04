@@ -507,7 +507,11 @@ shared channel secret.
 
 | Env var | Meaning | Default |
 |---|---|---|
-| `ZETTEL_SMCP_SECRET_KEY` | shared secret for the encrypted channel | required |
+| `ZETTEL_SMCP_SECRET_KEY` | shared secret for the encrypted channel (SMCP 3) | required, unless `ZETTEL_SMCP_V4_ONLY` |
+| `ZETTEL_SMCP_IDENTITY_KEY` | SMCP 4.0: path of this server's Ed25519 key (made on first use; its public key is logged for clients to pin). Set, 4.0 handshakes are answered: per-session keys, no shared secret | none (4.0 off) |
+| `ZETTEL_SMCP_V4_ONLY` | refuse SMCP 3 (`1`/`true`); then no `ZETTEL_SMCP_SECRET_KEY` is needed | off |
+| `ZETTEL_SMCP_CLIENT_KEYS` | `api_key=<client key hex>` pairs: that API key is accepted only in a 4.0 session whose client proved that key (for a gateway: its instance key), so the API key alone is of no use | none |
+| `ZETTEL_SMCP_REQUIRE_CLIENT_KEY` | refuse 4.0 clients that prove no key | off |
 | `ZETTEL_SMCP_API_KEY` / `_API_KEYS` | single key, or `key=ns` pairs | required |
 | `ZETTEL_SMCP_JWT_SECRET` | JWT signing secret, independent of the channel key | required for multi-namespace; else random per-process |
 | `ZETTEL_SMCP_DELEGATE_KEYS` | keys of trusted front ends (a gateway that authenticates its callers) that may name the `namespace` and the `author` of each call | none |
