@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use or build on this work, please cite it as below."
+type: software
+title: "zettelkasten-memory"
+abstract: "Private, linked long-term memory for AI agents: encrypted at rest, personal data tokenized before indexing, isolated per tenant."
+authors:
+  - family-names: Keller
+    given-names: Kevin
+    website: "https://kevinkeller.org"
+repository-code: "https://github.com/KellerKev/zettelkasten-memory"
+license: MIT
+version: "0.7.1"
