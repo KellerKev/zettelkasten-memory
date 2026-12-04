@@ -1,5 +1,13 @@
 # zettelkasten-memory
 
+**Agents forget everything between sessions, and the usual fix creates a new risk:** a vector store
+full of raw conversations, personal data in plain text, copies sent to a third-party embedding API,
+and one index shared by every user and tenant.
+
+zettelkasten-memory gives agents a memory that links what it learns and keeps it private:
+encrypted at rest, personal data tokenized before it is indexed or embedded, each tenant's
+memories isolated in storage.
+
 Zettelkasten-inspired **secure semantic memory** for AI agents. Works standalone or as a drop-in plugin for **CrewAI**, **LangGraph**, and **Claude Code** (via MCP) — and serves multi-tenant agent fleets over **SMCP**, an authenticated, end-to-end-encrypted tool channel.
 
 Each memory is a "zettel" (note) that is automatically tagged, scored by importance, and **linked to related memories** by semantic similarity. Search results are ranked by a composite score of text similarity, importance, recency, and graph connectivity — so well-connected, important memories surface first.
