@@ -68,10 +68,14 @@ def test_store_and_search_over_version_4(tmp_path):
 
 def test_an_api_key_bound_to_a_client_key_is_useless_without_it(tmp_path):
     gw = v4.load_or_create_identity(str(tmp_path / "gw.key"))
-    srv = _server(tmp_path, client_keys={"key-a": v4.public_hex(gw)})
+    nxt = v4.load_or_create_identity(str(tmp_path / "gw-next.key"))
+    srv = _server(tmp_path, client_keys={"key-a": [v4.public_hex(gw), v4.public_hex(nxt)]})
     pin = v4.public_hex(srv.identity)
     ok = _session(srv, [("auth", {"api_key": "key-a"})], identity=gw, pin=pin)
     assert ok[0][0] == "auth" and ok[0][1]["status"] == "success"
+    # during the gateway's key rotation both keys are accepted
+    ok = _session(srv, [("auth", {"api_key": "key-a"})], identity=nxt, pin=pin)
+    assert ok[0][1]["status"] == "success"
     other = v4.load_or_create_identity(str(tmp_path / "other.key"))
     no = _session(srv, [("auth", {"api_key": "key-a"})], identity=other, pin=pin)
     assert no[0][0] == "error" and "registered client key" in no[0][1]["error"]
@@ -124,7 +128,9 @@ def test_config_from_env(tmp_path):
     env = {"ZETTEL_SMCP_V4_ONLY": "1", "ZETTEL_SMCP_IDENTITY_KEY": str(tmp_path / "k"),
            "ZETTEL_SMCP_API_KEY": "key-a", "ZETTEL_SMCP_CLIENT_KEYS": "key-a=" + "ab" * 32}
     cfg = SMCPServerConfig.from_env(env)
-    assert cfg.v4_only and cfg.client_keys == {"key-a": "ab" * 32} and not cfg.secret_key
+    assert cfg.v4_only and cfg.client_keys == {"key-a": ["ab" * 32]} and not cfg.secret_key
+    two = SMCPServerConfig.from_env(dict(env, ZETTEL_SMCP_CLIENT_KEYS="key-a=" + "ab" * 32 + ",key-a=" + "cd" * 32))
+    assert two.client_keys == {"key-a": ["ab" * 32, "cd" * 32]}
     with pytest.raises(SystemExit, match="IDENTITY_KEY"):
         SMCPServerConfig.from_env({"ZETTEL_SMCP_V4_ONLY": "1", "ZETTEL_SMCP_API_KEY": "key-a"})
     with pytest.raises(SystemExit, match="not an API key"):

@@ -164,9 +164,10 @@ class SMCPServerConfig:
     # handshakes are answered next to version 3; v4_only refuses version 3 (then no secret_key).
     identity_key: str = ""
     v4_only: bool = False
-    # API key -> client key (hex): that API key is accepted only in a 4.0 session whose client
-    # proved this key (e.g. a gateway's instance key), so the API key alone is of no use.
-    client_keys: dict[str, str] = field(default_factory=dict)
+    # API key -> client keys (hex): that API key is accepted only in a 4.0 session whose client
+    # proved one of these keys (e.g. a gateway's instance key; two while it rotates its key), so the
+    # API key alone is of no use.
+    client_keys: dict[str, list[str]] = field(default_factory=dict)
     require_client_key: bool = False
 
     @classmethod
@@ -220,17 +221,18 @@ class SMCPServerConfig:
                 "forge tokens for another tenant"
             )
 
-        client_keys: dict[str, str] = {}
+        client_keys: dict[str, list[str]] = {}
         for pair in _env("CLIENT_KEYS", env).split(","):
             pair = pair.strip()
             if not pair:
                 continue
             key, _, ck = pair.rpartition("=")
             if not key or len(ck) != 64:
-                raise SystemExit("ZETTEL_SMCP_CLIENT_KEYS entries must be api_key=<64 hex> pairs")
+                raise SystemExit("ZETTEL_SMCP_CLIENT_KEYS entries must be api_key=<64 hex> pairs "
+                                 "(repeat an api_key to accept several client keys)")
             if key not in api_keys:
                 raise SystemExit("ZETTEL_SMCP_CLIENT_KEYS names a key that is not an API key")
-            client_keys[key] = ck.lower()
+            client_keys.setdefault(key, []).append(ck.lower())   # repeat a key for several
 
         delegates = frozenset(k.strip() for k in _env("DELEGATE_KEYS", env).split(",") if k.strip())
         if delegates - set(api_keys):
@@ -421,8 +423,10 @@ class ZettelSMCPServer:
         if namespace is None:
             logger.warning("auth failed for connection")
             return self._error(message["id"], "Authentication failed")
-        required = next((ck for k, ck in self.config.client_keys.items() if _hmac.compare_digest(api_key, k)), None)
-        if required is not None and not (self._plain and self._conn_key == required):
+        required = next((cks for k, cks in self.config.client_keys.items() if _hmac.compare_digest(api_key, k)), None)
+        if isinstance(required, str):
+            required = [required]
+        if required is not None and not (self._plain and self._conn_key in required):
             logger.warning("auth refused: the API key needs its registered client key (SMCP 4.0)")
             return self._error(message["id"], "this key must come with its registered client key (SMCP 4.0)")
 
