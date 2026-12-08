@@ -21,16 +21,19 @@ flowchart LR
     C --> E[Tagged, scored<br/>and embedded]
     E --> K[Linked to related<br/>memories]
     K --> S[(Encrypted store<br/>one namespace per tenant)]
-    A -->|search| R[Ranked by similarity, importance,<br/>recency and connections]
+    A -->|search| R[Ranked by relevance: keywords + meaning,<br/>optional reranker, then importance and recency]
     S --> R
 ```
 
 1. **Protect.** Personal data is replaced with deterministic tokens before a memory is indexed or
    sent to an embedding provider, and memories are encrypted at rest.
-2. **Link.** Each memory (a "zettel") is tagged, scored for importance and linked to related
-   memories by semantic similarity.
-3. **Recall.** Search ranks results by text similarity, importance, recency and graph connectivity,
-   so well-connected, important memories surface first.
+2. **Link.** Each memory (a "zettel") is tagged, carries the importance its writer gives it
+   (0.5 by default; nothing is inferred) and is linked to the memories that are unusually
+   similar to it (at most 10).
+3. **Recall.** Search finds candidates by keywords and meaning together (hybrid), can rerank them
+   with a cross-encoder, and lets importance and recency break near-ties. On the LoCoMo
+   benchmark, 75% of the turns that answer a question are in the top 10 (hybrid + reranker);
+   every default is measured, see [How search ranks](docs/guide.md#how-search-ranks).
 4. **Isolate.** Each tenant's memories live in their own namespace at the storage level, which
    makes the library suitable for multi-tenant agent fleets.
 
@@ -39,7 +42,7 @@ flowchart LR
 | Area | What it provides |
 |---|---|
 | **Security** | AES-256-GCM encryption at rest, deterministic personal-data tokenization (AES-SIV), storage-level namespace isolation, provenance on every memory (source, original text, trust level, authenticated writer) in context and as a filter |
-| **Backends** | TF-IDF (no API keys), embeddings, hybrid, and FAISS for scale, all updated incrementally (one embedding per stored memory); optional vector compression (about 7.7x smaller than float32, measured) |
+| **Backends** | TF-IDF (no API keys), embeddings, hybrid (the default with a provider), and FAISS for scale, all updated incrementally (one embedding per stored memory); optional reranking (local cross-encoder, Cohere, Jina, Voyage, llama.cpp); optional vector compression (about 7.7x smaller than float32, measured) |
 | **Embedding providers** | Ollama and sentence-transformers locally; OpenAI, Snowflake Cortex, Cohere and Voyage AI as services |
 | **Integrations** | an MCP server for Claude Code, a multi-tenant SMCP server that accepts federated requests with delegation chains, CrewAI and LangGraph adapters |
 | **Memory management** | facts that change over time (superseding with history, `as_of` search, validity windows), importance decay and reinforcement, eviction, streaming persistence, consolidation and graph visualisation; erasure of what a person wrote or what mentions them (links and vectors included); several agents and processes sharing one store without losing writes |

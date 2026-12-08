@@ -14,6 +14,7 @@ The complete reference. A short introduction is in the [README](../README.md).
 - [SMCP Server (secure, multi-tenant)](#smcp-server-secure-multi-tenant)
 - [CrewAI Adapter](#crewai-adapter)
 - [LangGraph Adapter](#langgraph-adapter)
+- [How search ranks](#how-search-ranks)
 - [How It Works](#how-it-works)
 - [Configuration](#configuration)
 - [Development](#development)
@@ -784,25 +785,182 @@ Namespaces are mapped to zettel metadata so memories from different users/thread
 
 ---
 
+## How search ranks
+
+Every default below was chosen by measurement on
+[LoCoMo](https://github.com/snap-research/locomo): 10 long conversations
+(5,882 turns) with 1,540 questions that say which turns hold their answer, so
+retrieval can be scored without an LLM. Each turn is stored as a memory, each
+question searched, and we count how often the answer turns come back.
+Settings were tuned on conversations 1-5 and checked on 6-10.
+`benchmarks/retrieval.py` reproduces every number (`benchmarks/README.md`);
+the raw results are in `benchmarks/results/`.
+
+### The pipeline
+
+1. **First stage** (the backend) scores memories against the query: TF-IDF,
+   embeddings, or both fused (hybrid).
+2. **Reranking** (optional) reads the query next to each of the top
+   `rerank_depth` (30) candidates with a cross-encoder or a rerank API and
+   rescores them.
+3. **Ranking** adjusts by importance and recency, scaled to how far apart the
+   candidates are (below), and the top `limit` are returned.
+
+### Results (recall@10: share of answer turns in the top 10, all 1,540 questions)
+
+| Setup | 0.10 defaults | now | held-out half, now |
+|---|---|---|---|
+| TF-IDF (no provider) | 0.477 | 0.523 | 0.499 |
+| Embeddings (nomic-embed-text) | 0.665 | 0.665 | 0.643 |
+| **Hybrid** (default with a provider) | 0.627 | **0.697** | 0.682 |
+| Hybrid + cross-encoder rerank | n/a | **0.749** | 0.741 |
+
+MRR@10 (how high the first answer turn ranks) is 0.484 for hybrid and 0.637
+with reranking. The cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`, 22M
+parameters, CPU) adds about 14 ms per search at depth 30. On the held-out half,
+depth 10 only reorders the first stage's top 10 (MRR 0.599, recall@10 unchanged
+at 0.682), depth 20 reaches 0.723, depth 30 0.741 and depth 50 0.746.
+
+These are retrieval numbers on one benchmark of chat turns with one embedding
+model; end-to-end answer accuracy and other benchmarks are separate work.
+
+### Hybrid fusion
+
+Hybrid runs TF-IDF and embeddings and merges their rankings with reciprocal
+rank fusion: a memory's fused score is `sum weight / (rrf_k + rank)` over the
+two lists. With the textbook `rrf_k=60` and equal weights, hybrid was *worse*
+than embeddings alone (0.627 against 0.665): the weaker keyword ranking pulled
+the stronger semantic one down. On conversations 1-5:
+
+| tfidf_weight \ rrf_k | 5 | 10 | 20 | 60 |
+|---|---|---|---|---|
+| 0.25 | 0.704 | 0.699 | 0.697 | 0.697 |
+| **0.5** | 0.714 | **0.712** | 0.711 | 0.669 |
+| 1.0 | 0.698 | 0.701 | 0.678 | 0.629 |
+
+(embeddings alone: 0.687). Defaults: `tfidf_weight=0.5, rrf_k=10`, the middle
+of the good region rather than its single best cell. Keyword search still
+earns its place: exact names, ids and numbers that embeddings blur.
+
+### Ranking: importance and recency
+
+```
+score = relevance + spread * ( importance_weight * (2*importance - 1)
+                             + recency_weight    * (2*recency - 1)
+                             + connection_weight * min(links, cap) / cap )
+```
+
+`spread` is the standard deviation of relevance among the top 50 candidates,
+so a weight is in units of "how far apart the candidates are": with
+`importance_weight=0.25` a memory of importance 1.0 gains a quarter of a
+standard deviation over a neutral one (0.5). `recency = 1 / (1 + days since
+last use / 7)`. Configure with `ZettelMemory(ranking=Ranking(...))`.
+
+Until 0.10 these factors *multiplied* the similarity. Embedding similarities
+of the top candidates sit close together (0.70 against 0.68), so any
+multiplier reshuffles them. With importance that carries no information
+(random, as importance set by an agent often nearly is), the old formula cut
+recall@10 from 0.665 to **0.179**. The additive, spread-scaled form bounds
+what a weak signal can cost:
+
+| importance_weight | random importance | informative importance* |
+|---|---|---|
+| 0 | 0.665 | 0.665 |
+| 0.1 | 0.662 | 0.669 |
+| **0.25** (default) | 0.654 | 0.672 |
+| 0.5 | 0.651 | 0.675 |
+| 1.0 | 0.626 | 0.681 |
+
+\* answer turns get importance from U(0.5, 1), the rest from U(0, 1).
+
+Recency with random last-use times over 60 days costs 0.2% at weight 0.1 (the
+default) and 0.8% at 0.25. LoCoMo cannot show recency's benefit (every memory
+is equally old), so it stays small. These weights matter only when importance
+and use actually vary; with the defaults, relevance decides.
+
+**Importance is not inferred.** It is what the caller passes (0..1, default
+0.5), optionally nudged up each time a memory is retrieved (`reinforcement`)
+and faded for unused memories at read time (`importance_half_life_days`), both
+off by default.
+
+### Links
+
+A new memory links to the existing memories in its namespace that are
+*unusually similar*: at least `mean + link_z * std` of its similarities to the
+store (`link_z=2.0`), at most `max_links=10`. In a namespace with fewer than
+20 memories, where a spread means little, a fixed per-backend cut applies
+(TF-IDF 0.25, embeddings 0.6). Pass `connection_threshold=0.4` for a fixed
+cut, `max_links=None` for no cap.
+
+Until 0.10 every backend used a fixed 0.25 cosine with no cap. With
+nomic-embed-text, unrelated sentences score about 0.4, so every memory linked
+to every other: **608 links per memory** in conversations of ~590 turns,
+making the graph meaningless and the store large. Now: 9.5 links per memory,
+and 26% of the turn pairs that one question needs together are directly
+linked.
+
+Links no longer raise a memory's rank (`connection_weight=0`). Rewarding
+well-linked memories measured harmful whenever link counts vary (TF-IDF
+recall@10 0.477 with it, 0.535 without; with auto links on embeddings it fell
+to 0.342) and neutral only when everything is linked to everything. Links
+serve navigation (`get_connected`, `memory_connections`), consolidation and
+the graph view.
+
+### Store size (`max_zettels`, default 20,000)
+
+Measured with a fast stand-in embedder, so the times are zettel's own (a real
+embedding call adds its latency once per store and once per search):
+
+| memories | add | search | save (whole file) | file |
+|---|---|---|---|---|
+| 1,000 | 0.4 ms | 0.7 ms | 7 ms | 1.8 MB |
+| 5,000 | 0.7 ms | 3.6 ms | 40 ms | 10 MB |
+| 20,000 | 1.7 ms | 18 ms | 170 ms | 42 MB |
+
+(embedding backend; TF-IDF: 4 ms per add and 23 ms per search at 20,000.)
+The servers save after every change, so at 20,000 memories a write costs
+about 170 ms; beyond that use the journal (`enable_journal`) and FAISS. The
+old cap of 5,000 was not a performance limit, and reaching it means
+forgetting (least valuable memories are evicted), so it was raised.
+
+Filling a store used to be quadratic in two places, both fixed: TF-IDF refit
+its whole vocabulary on every add (now it projects new memories onto the
+fitted vocabulary and refits after 10% growth), and the embedding index
+copied its whole matrix on every add (now an amortised buffer): 20,000
+embedding memories took 114 s to store, now 18 s.
+
+### Rerankers
+
+```python
+from zettelkasten_memory.rerank import get_reranker
+
+mem = ZettelMemory(backend=HybridBackend(embed_fn=...),
+                   reranker=get_reranker("cross-encoder"),   # local, pip install sentence-transformers
+                   rerank_depth=30)
+get_reranker("cohere")      # COHERE_API_KEY
+get_reranker("jina")        # JINA_API_KEY
+get_reranker("voyage")      # VOYAGE_API_KEY
+get_reranker("llamacpp", base_url="http://localhost:8080/v1")  # llama-server --reranking
+```
+
+Servers: `--rerank cross-encoder|cohere|jina|voyage|llamacpp`,
+`--rerank-model`, `--rerank-url`, `--rerank-depth`. A reranker that fails
+falls back to the first-stage order (logged), so search keeps working. Only
+the local cross-encoder was measured here; the API rerankers share one
+request format and are tested against a local stand-in server.
+
+---
+
 ## How It Works
 
 ### Storage
 
 Each zettel stores: content, metadata (arbitrary key-value), auto-extracted tags, importance (0-1), bidirectional connections to other zettels, creation/access timestamps, and an access counter.
 
-### Auto-linking
+### Auto-linking and search ranking
 
-When a new zettel is added, the backend compares it against all existing zettels. Any pair exceeding `connection_threshold` (default 0.25 cosine similarity) gets a bidirectional link.
-
-### Search Ranking
-
-```
-score = similarity * importance * (0.7 + 0.3 * recency) * connection_boost
-```
-
-- **recency** decays over days since last access
-- **connection_boost** rewards well-connected zettels (up to 2x for 10+ links)
-- Falls back to keyword overlap when the backend yields no matches
+See [How search ranks](#how-search-ranks): what decides a result's position,
+how memories get linked, and the measurements behind every default.
 
 ### Importance decay and reinforcement (opt-in)
 
@@ -826,11 +984,15 @@ Both settings persist with the store.
 
 ### Eviction
 
-When over capacity, the least-valuable zettels are removed:
+When over `max_zettels`, the least-valuable zettels are removed (10 more
+than the excess, so a full store does not evict on every add):
 
 ```
-value = importance * (1 + access_count) * recency
+value = importance * (1 + access_count) * recency       (recency: 1 / (1 + days))
+value *= 0.1  if superseded or expired                    (history goes first)
 ```
+
+This is a heuristic; nothing in the benchmarks exercises eviction.
 
 ### Persistence
 
@@ -877,23 +1039,21 @@ PII never leaves the process.
 ## Configuration
 
 ```python
-from zettelkasten_memory import ZettelMemory, TfidfBackend, EmbeddingBackend
+from zettelkasten_memory import ZettelMemory, TfidfBackend, EmbeddingBackend, HybridBackend
+from zettelkasten_memory.core import Ranking
 
-# TF-IDF (default)
+# TF-IDF (default), with the defaults spelled out
 mem = ZettelMemory(
-    max_zettels=5000,              # capacity before eviction
-    connection_threshold=0.25,      # min similarity to auto-link
+    max_zettels=20000,             # capacity before eviction
+    connection_threshold=None,     # None: link the unusually similar (mean + link_z std)
+    link_z=2.0,
+    max_links=10,                  # links per new memory
+    ranking=Ranking(importance_weight=0.25, recency_weight=0.1,
+                    recency_scale_days=7.0, connection_weight=0.0),
 )
 
-# Custom TF-IDF settings
-mem = ZettelMemory(
-    backend=TfidfBackend(max_features=10000, ngram_range=(1, 3)),
-)
-
-# Embeddings with provider
-mem = ZettelMemory(
-    backend=EmbeddingBackend.from_provider("ollama"),
-)
+# Hybrid (what the servers use with a provider)
+mem = ZettelMemory(backend=HybridBackend(embedding=EmbeddingBackend.from_provider("ollama")))
 
 # Embeddings with compression
 from zettelkasten_memory import TurboQuantCompressor
@@ -932,6 +1092,7 @@ Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
 - ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
+- ~~**Measured search quality**~~ ✅ — LoCoMo retrieval benchmark; hybrid fusion tuned (default with a provider), optional rerankers (cross-encoder, Cohere, Jina, Voyage, llama.cpp), spread-scaled importance/recency weights, adaptive capped linking, 20,000-memory default cap with measured costs
 - ~~**Facts that change, and provenance**~~ ✅ — `supersedes` chains with history and `as_of` search, validity windows, `possibly_outdated` on store; source, original text, trust level and authenticated writer on every memory, in context headers and as a filter
 - ~~**Erasure and concurrent writers**~~ ✅ — deletes drop vectors and journal copies at once, `delete_where`/`memory_erase` by author or mention; cross-process store lock with re-read-on-change transactions; incremental embedding
 - ~~**Embedding persistence**~~ ✅ — vectors saved/loaded without re-embedding

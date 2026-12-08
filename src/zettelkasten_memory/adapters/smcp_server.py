@@ -888,10 +888,15 @@ def main() -> None:
     parser.add_argument(
         "--backend",
         type=str,
-        default="embedding",
+        default="hybrid",
         choices=["embedding", "hybrid", "faiss"],
-        help="Index type for provider embeddings: embedding|hybrid|faiss",
+        help="Index type for provider embeddings: hybrid (default)|embedding|faiss",
     )
+    parser.add_argument("--rerank", type=str, default=None,
+                        help="cross-encoder|cohere|jina|voyage|llamacpp|none (default none)")
+    parser.add_argument("--rerank-model", type=str, default=None)
+    parser.add_argument("--rerank-url", type=str, default=None)
+    parser.add_argument("--rerank-depth", type=int, default=None)
     parser.add_argument("--faiss-index", type=str, default="flat", choices=["flat", "hnsw"])
     parser.add_argument(
         "--encrypt",
@@ -947,7 +952,14 @@ def main() -> None:
         backend_type=args.backend,
         faiss_index=args.faiss_index,
     )
-    memory = _tools.build_memory(args.persist, backend, camouflage=camouflage)
+    try:
+        reranker = _tools.build_reranker(args.rerank, args.rerank_model, args.rerank_url)
+    except (ImportError, ValueError) as exc:
+        raise SystemExit(str(exc))
+    memory = _tools.build_memory(
+        args.persist, backend, camouflage=camouflage, reranker=reranker,
+        rerank_depth=args.rerank_depth,
+    )
     server = ZettelSMCPServer(memory, config, args.persist, encrypt=encrypt)
     asyncio.run(server.serve())
 

@@ -25,6 +25,7 @@ implement it; a backend without it is rebuilt after every change, as before.
 from __future__ import annotations
 
 import base64
+import math
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
@@ -89,6 +90,9 @@ from sklearn.metrics.pairwise import cosine_similarity
 class TfidfBackend:
     """Search backend powered by scikit-learn TF-IDF vectors."""
 
+    # fixed auto-link cut for namespaces too small for the adaptive one
+    link_threshold = 0.25
+
     def __init__(
         self,
         max_features: int = 5000,
@@ -105,6 +109,17 @@ class TfidfBackend:
         self._vectors = None
         self._id_order: list[str] = []
         self._dirty = True
+        self._fitted_n = 0  # documents in the last fit
+        self._added_since_fit = 0
+
+    # A refit (vocabulary and document frequencies) costs O(store size), so
+    # refitting on every add made filling a store quadratic. New documents
+    # are instead projected onto the fitted vocabulary, and the index is
+    # refitted once the store has grown by REFIT_GROWTH since the last fit.
+    # Until then, words that first appeared in those newest documents carry
+    # no TF-IDF weight (a query made only of such words falls back to the
+    # keyword search, which does see them).
+    REFIT_GROWTH = 0.1
 
     # -- protocol -------------------------------------------------
 
@@ -126,14 +141,28 @@ class TfidfBackend:
         try:
             self._vectors = self._vectorizer.fit_transform(texts)
             self._dirty = False
+            self._fitted_n = len(ids)
+            self._added_since_fit = 0
         except ValueError:
             self._vectors = None
 
-    # TF-IDF weights depend on the whole corpus (document frequencies), so a
-    # change is a refit; it is cheap and local (no embedding calls) and the
-    # fitted index is never persisted.
     def add(self, ids: list[str], texts: list[str]) -> None:
-        if ids:
+        if not ids:
+            return
+        if self._dirty or self._vectors is None:
+            self._dirty = True
+            return
+        present = set(ids) & set(self._id_order)
+        if present:
+            self.remove(list(present))
+            if self._dirty:
+                return
+        from scipy.sparse import vstack
+
+        self._vectors = vstack([self._vectors, self._vectorizer.transform(texts)]).tocsr()
+        self._id_order.extend(ids)
+        self._added_since_fit += len(ids)
+        if self._added_since_fit >= max(1, math.ceil(self.REFIT_GROWTH * self._fitted_n)):
             self._dirty = True
 
     def remove(self, ids: list[str]) -> None:
@@ -164,6 +193,18 @@ class TfidfBackend:
         ]
         pairs.sort(key=lambda x: x[1], reverse=True)
         return pairs
+
+    def similarity_vector(self, text: str) -> tuple[list[str], np.ndarray] | None:
+        """(ids, cosine similarities) for every indexed row, vectorised."""
+        if self._vectors is None or len(self._id_order) == 0:
+            return None
+        try:
+            return (
+                self._id_order,
+                cosine_similarity(self._vectorizer.transform([text]), self._vectors)[0],
+            )
+        except Exception:
+            return None
 
     def find_similar(self, text: str, threshold: float) -> list[tuple[str, float]]:
         if self._vectors is None or len(self._id_order) == 0:
@@ -242,6 +283,10 @@ class EmbeddingBackend:
         backend = EmbeddingBackend.from_provider("openai", model="text-embedding-3-small")
     """
 
+    # fixed auto-link cut for namespaces too small for the adaptive one;
+    # calibrated on nomic-embed-text (related facts 0.51-0.57, unrelated 0.41)
+    link_threshold = 0.6
+
     def __init__(
         self,
         embed_fn: EmbedFn | None = None,
@@ -256,6 +301,7 @@ class EmbeddingBackend:
         self._compressed: CompressedVectors | None = None
         self._id_order: list[str] = []
         self._dirty = True
+        self._buf: np.ndarray | None = None  # growth buffer behind _vectors
         # the last text embedded as a query: storing a memory first probes for
         # links with its text, then appends that same vector instead of
         # embedding the text a second time
@@ -355,15 +401,37 @@ class EmbeddingBackend:
             vecs = self._embed(texts)
         empty = not self._id_order
         if self._vectors is not None or empty:
-            self._vectors = (
-                vecs if empty or self._vectors is None else np.vstack([self._vectors, vecs])
-            )
+            self._vectors = vecs if empty or self._vectors is None else self._append_rows(vecs)
         if self._compressed is not None or (empty and self._compressor is not None):
             new = self._active_compressor().compress(vecs)
             self._compressed = (
                 new if empty or self._compressed is None else self._compressed.concat(new)
             )
         self._id_order.extend(ids)
+
+    def _append_rows(self, vecs: np.ndarray) -> np.ndarray:
+        """Append rows with amortised growth: the backing buffer doubles when
+        full, so storing n memories copies O(n) rows in total instead of the
+        whole matrix on every add. Returns a view of the live rows."""
+        n, k = self._vectors.shape[0], vecs.shape[0]
+        buf = self._buf
+        if (
+            buf is None
+            or self._vectors.base is not buf
+            or buf.shape[1] != vecs.shape[1]
+            or n + k > buf.shape[0]
+        ):
+            new = np.empty((max(2 * (n + k), 64), vecs.shape[1]), dtype=np.float32)
+            new[:n] = self._vectors
+            buf = new
+        buf[n : n + k] = vecs
+        self._buf = buf
+        return buf[: n + k]
+
+    def similarity_vector(self, text: str) -> tuple[list[str], np.ndarray] | None:
+        """(ids, similarities) for every indexed row, vectorised."""
+        sims = self._similarities(text)
+        return None if sims is None else (self._id_order, sims)
 
     def remove(self, ids: list[str]) -> None:
         """Drop the rows of *ids* — always, even while the index is stale, so
@@ -413,15 +481,15 @@ class EmbeddingBackend:
         sims = self._similarities(text)
         if sims is None:
             return []
-        pairs = [(self._id_order[i], float(s)) for i, s in enumerate(sims) if s > 0.0]
-        pairs.sort(key=lambda x: x[1], reverse=True)
-        return pairs
+        idx = np.nonzero(sims > 0.0)[0]
+        idx = idx[np.argsort(-sims[idx], kind="stable")]
+        return [(self._id_order[i], float(sims[i])) for i in idx]
 
     def find_similar(self, text: str, threshold: float) -> list[tuple[str, float]]:
         sims = self._similarities(text)
         if sims is None:
             return []
-        return [(self._id_order[i], float(s)) for i, s in enumerate(sims) if float(s) >= threshold]
+        return [(self._id_order[i], float(sims[i])) for i in np.nonzero(sims >= threshold)[0]]
 
     def extract_tags(self, text: str) -> set[str]:
         # Embeddings don't produce term-level importance, so fall back to
@@ -531,7 +599,12 @@ class HybridBackend:
         backend = HybridBackend(embed_fn=my_embed_fn)
         backend = HybridBackend(embedding=EmbeddingBackend.from_provider("ollama"))
         mem = ZettelMemory(backend=backend)
+
+    Defaults (``tfidf_weight=0.5``, ``rrf_k=10``) were tuned on half of LoCoMo
+    and checked on the other half; see the guide's "How search ranks".
     """
+
+    link_threshold = 0.6  # linking uses the embeddings (see find_similar)
 
     def __init__(
         self,
@@ -539,9 +612,9 @@ class HybridBackend:
         *,
         tfidf: "TfidfBackend | None" = None,
         embedding: "EmbeddingBackend | None" = None,
-        tfidf_weight: float = 1.0,
+        tfidf_weight: float = 0.5,
         embedding_weight: float = 1.0,
-        rrf_k: int = 60,
+        rrf_k: int = 10,
     ) -> None:
         if embedding is None and embed_fn is None:
             raise ValueError(
@@ -602,6 +675,9 @@ class HybridBackend:
         pairs = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)
         return pairs
 
+    def similarity_vector(self, text: str) -> tuple[list[str], np.ndarray] | None:
+        return self._embedding.similarity_vector(text) or self._tfidf.similarity_vector(text)
+
     def find_similar(self, text: str, threshold: float) -> list[tuple[str, float]]:
         # Linking thresholds are calibrated on cosine similarity; use the
         # semantic backend, falling back to TF-IDF only if it has no vectors.
@@ -634,9 +710,9 @@ class HybridBackend:
         return cls(
             tfidf=tfidf,
             embedding=embedding,
-            tfidf_weight=data.get("tfidf_weight", 1.0),
+            tfidf_weight=data.get("tfidf_weight", 0.5),
             embedding_weight=data.get("embedding_weight", 1.0),
-            rrf_k=data.get("rrf_k", 60),
+            rrf_k=data.get("rrf_k", 10),
         )
 
 
@@ -675,6 +751,8 @@ class FaissBackend:
 
     Requires ``faiss-cpu`` (extra: ``zettelkasten-memory[faiss]``).
     """
+
+    link_threshold = 0.6  # as EmbeddingBackend
 
     def __init__(
         self,

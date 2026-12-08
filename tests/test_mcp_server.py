@@ -72,15 +72,25 @@ def test_build_backend_tfidf():
     assert isinstance(build_backend("tfidf"), TfidfBackend)
 
 
+def _embedding_half(backend):
+    """The EmbeddingBackend inside the default (hybrid) backend."""
+    from zettelkasten_memory.backends import HybridBackend
+
+    assert isinstance(backend, HybridBackend)
+    assert isinstance(backend._embedding, EmbeddingBackend)
+    return backend._embedding
+
+
 def test_build_backend_ollama():
     backend = build_backend("ollama", model="nomic-embed-text")
-    assert isinstance(backend, EmbeddingBackend)
+    _embedding_half(backend)  # hybrid is the default with a provider
+    assert isinstance(build_backend("ollama", backend_type="embedding"), EmbeddingBackend)
 
 
 def test_build_backend_ollama_compressed():
-    backend = build_backend("ollama", compression=True)
-    assert isinstance(backend, EmbeddingBackend)
-    assert backend._compressor is not None
+    assert _embedding_half(build_backend("ollama", compression=True))._compressor is not None
+    plain = build_backend("ollama", compression=True, backend_type="embedding")
+    assert plain._compressor is not None
 
 
 def test_build_backend_hybrid():
@@ -106,22 +116,19 @@ def test_build_backend_tfidf_ignores_backend_type():
 
 def test_build_backend_openai_env_token(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    backend = build_backend("openai")
-    assert isinstance(backend, EmbeddingBackend)
+    backend = _embedding_half(build_backend("openai"))
     assert backend._embed_fn._api_key == "sk-test"
 
 
 def test_build_backend_snowflake_env_token(monkeypatch):
     monkeypatch.setenv("SNOWFLAKE_PAT_TOKEN", "pat-secret")
-    backend = build_backend("snowflake", account="org-acct")
-    assert isinstance(backend, EmbeddingBackend)
+    backend = _embedding_half(build_backend("snowflake", account="org-acct"))
     assert backend._embed_fn._token == "pat-secret"
     assert backend._embed_fn._account == "org-acct"
 
 
 def test_build_backend_malgra():
-    backend = build_backend("malgra", base_url="http://127.0.0.1:9999")
-    assert isinstance(backend, EmbeddingBackend)
+    backend = _embedding_half(build_backend("malgra", base_url="http://127.0.0.1:9999"))
     assert backend._embed_fn.base_url == "http://127.0.0.1:9999"
 
 
@@ -476,3 +483,29 @@ async def test_compressed_server_search(mcp_server_compressed):
     )
     assert len(results) > 0
     assert "GPU" in results[0]["content"]
+
+
+def test_embedding_store_served_hybrid_keeps_its_vectors(tmp_path):
+    """Upgrading to the hybrid default must not re-embed an embedding store."""
+    import numpy as np
+
+    from zettelkasten_memory import ZettelMemory
+    from zettelkasten_memory.adapters._tools import build_memory
+    from zettelkasten_memory.backends import HybridBackend
+
+    calls: list[str] = []
+
+    def embed(texts):
+        calls.extend(texts)
+        return np.array([[float(len(t)), 1.0, float(t.count("a"))] for t in texts])
+
+    mem = ZettelMemory(backend=EmbeddingBackend(embed_fn=embed))
+    for t in ("alpha note", "beta note", "gamma note"):
+        mem.add(t)
+    path = str(tmp_path / "s.json")
+    mem.save(path)
+    calls.clear()
+    served = build_memory(path, HybridBackend(embed_fn=embed))
+    assert isinstance(served._backend, HybridBackend)
+    served.search("alpha", record_access=False)
+    assert calls == ["alpha"]  # only the query was embedded

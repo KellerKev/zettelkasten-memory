@@ -96,6 +96,8 @@ def create_mcp_server(
     namespace: str | None = None,
     encrypt: bool | str = "auto",
     camouflage=None,
+    reranker=None,
+    rerank_depth: int | None = None,
 ) -> Any:
     """Create an MCP server exposing ZettelMemory tools.
 
@@ -107,7 +109,9 @@ def create_mcp_server(
         raise ImportError("mcp is required. Install with: pixi add mcp")
 
     bound_ns = namespace or os.environ.get(_tools.ENV_NAMESPACE) or "default"
-    mem = _tools.build_memory(persist_path, backend, camouflage=camouflage)
+    mem = _tools.build_memory(
+        persist_path, backend, camouflage=camouflage, reranker=reranker, rerank_depth=rerank_depth
+    )
 
     mcp = FastMCP(name)
 
@@ -452,15 +456,29 @@ Secrets are read from environment variables only:
         "--compress",
         action="store_true",
         default=False,
-        help="Enable TurboQuant vector compression (reduces storage 3-8x)",
+        help="Compress stored vectors (~7.7x smaller than float32; ranking approximate after reload)",
     )
     parser.add_argument(
         "--backend",
         type=str,
-        default="embedding",
+        default="hybrid",
         choices=["embedding", "hybrid", "faiss"],
-        help="How to index a provider's embeddings: embedding (default), "
-        "hybrid (TF-IDF+embeddings via RRF), or faiss (scalable ANN)",
+        help="How to index a provider's embeddings: hybrid (default; TF-IDF+embeddings "
+        "via RRF), embedding (embeddings only), or faiss (scalable ANN)",
+    )
+    parser.add_argument(
+        "--rerank",
+        type=str,
+        default=None,
+        help="Rerank the top candidates: cross-encoder (local, needs sentence-transformers), "
+        "cohere, jina, voyage, llamacpp, or none (default). Keys from COHERE_API_KEY etc.",
+    )
+    parser.add_argument("--rerank-model", type=str, default=None, help="Reranker model")
+    parser.add_argument(
+        "--rerank-url", type=str, default=None, help="Reranker base URL (llamacpp/http)"
+    )
+    parser.add_argument(
+        "--rerank-depth", type=int, default=None, help="How many candidates to rerank (default 30)"
     )
     parser.add_argument(
         "--faiss-index",
@@ -533,6 +551,10 @@ Secrets are read from environment variables only:
         faiss_index=args.faiss_index,
     )
 
+    try:
+        reranker = _tools.build_reranker(args.rerank, args.rerank_model, args.rerank_url)
+    except (ImportError, ValueError) as exc:
+        parser.error(str(exc))
     server = create_mcp_server(
         persist_path=args.persist,
         name=args.name,
@@ -540,6 +562,8 @@ Secrets are read from environment variables only:
         namespace=args.namespace,
         encrypt=encrypt,
         camouflage=camouflage,
+        reranker=reranker,
+        rerank_depth=args.rerank_depth,
     )
     server.run()
 

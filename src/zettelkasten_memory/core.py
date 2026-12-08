@@ -41,6 +41,8 @@ from .backends import (
     backend_from_dict,
     embed_fn_of,
 )
+import numpy as np
+
 from .storelock import (
     DEFAULT_TIMEOUT,
     StoreConflictError,
@@ -188,6 +190,55 @@ _OPTIONAL_FIELDS = (
 TRUST_LEVELS = ("user", "agent", "tool", "external")
 
 
+@dataclass(frozen=True)
+class Ranking:
+    """How search turns a memory's relevance into its final score::
+
+        score = relevance + spread * (
+              importance_weight * (2 * importance - 1)
+            + recency_weight    * (2 * recency - 1)
+            + connection_weight * min(links, connection_cap) / connection_cap
+        )
+
+    *relevance* is the backend's similarity (or the reranker's score).
+    *spread* is the standard deviation of relevance among the top
+    candidates of this search, so each weight is in units of "how far apart
+    the candidates are": importance_weight=0.1 means a memory of importance
+    1.0 gains 0.1 standard deviations over a neutral (0.5) one. The same
+    weight then means the same on TF-IDF, embeddings or a reranker, whose raw
+    scores live on very different scales.
+    *importance* is the memory's importance after optional decay (0..1);
+    *recency* = 1 / (1 + days_since_last_access / recency_scale_days): 1 for
+    a memory used just now, 0.5 after *recency_scale_days*.
+
+    Defaults are small on purpose. On LoCoMo, importance and recency that
+    carry no information cost recall in proportion to their weight; the
+    guide's "How search ranks" has the measurements behind each default.
+    """
+
+    importance_weight: float = 0.25
+    recency_weight: float = 0.1
+    recency_scale_days: float = 7.0
+    connection_weight: float = 0.0
+    connection_cap: int = 10
+
+    def adjustment(self, importance: float, days_since_access: float, links: int) -> float:
+        recency = 1.0 / (1.0 + max(0.0, days_since_access) / self.recency_scale_days)
+        return (
+            self.importance_weight * (2.0 * importance - 1.0)
+            + self.recency_weight * (2.0 * recency - 1.0)
+            + self.connection_weight * min(links, self.connection_cap) / max(1, self.connection_cap)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+# the spread (std) of relevance is taken over this many top candidates: the
+# competition that decides a result list, not the long tail of weak matches
+RANK_SPREAD_TOP = 50
+
+
 @dataclass
 class SearchResult:
     """A zettel with its relevance score."""
@@ -220,8 +271,8 @@ class ZettelMemory:
 
     def __init__(
         self,
-        max_zettels: int = 5000,
-        connection_threshold: float = 0.25,
+        max_zettels: int = 20000,
+        connection_threshold: float | None = None,
         backend: SearchBackend | None = None,
         *,
         max_content_bytes: int = 65536,
@@ -229,7 +280,28 @@ class ZettelMemory:
         camouflage: "CamouflageCodec | None" = None,
         importance_half_life_days: float | None = None,
         reinforcement: float = 0.0,
+        max_links: int | None = 10,
+        link_z: float = 2.0,
+        ranking: Ranking | None = None,
+        reranker: Any = None,
+        rerank_depth: int = 30,
     ):
+        # Linking: a new memory links to existing ones in its namespace whose
+        # similarity is at least connection_threshold — a fixed cosine, whose
+        # meaning depends on the backend — or, with connection_threshold=None
+        # (the default), at least mean + link_z * std of its similarities to
+        # the rest of the namespace ("unusually similar here"), which works on
+        # any backend's scale; below AUTO_LINK_MIN_MEMORIES memories the
+        # backend's own fixed link_threshold is used. max_links keeps only the
+        # most similar (None: no cap). See the guide's "How search ranks".
+        self.max_links = max_links
+        self.link_z = float(link_z)
+        self.ranking = ranking or Ranking()
+        # Optional second stage: the top rerank_depth candidates are rescored
+        # by reranker.rerank(query, texts) -> relevance in 0..1 (a
+        # cross-encoder or a rerank API; see zettelkasten_memory.rerank).
+        self.reranker = reranker
+        self.rerank_depth = int(rerank_depth)
         self.max_zettels = max_zettels
         self.connection_threshold = connection_threshold
         self.max_content_bytes = max_content_bytes
@@ -482,8 +554,16 @@ class ZettelMemory:
         as_of: float | None = None,
         include_history: bool = False,
         trust: Iterable[str] | None = None,
+        record_access: bool = True,
     ) -> list[SearchResult]:
         """Search for relevant zettels using the backend with graph boosting.
+
+        *min_score* drops memories whose relevance (the backend's or
+        reranker's score, before importance and recency) is below it.
+
+        A search counts as an access of what it returns (access count,
+        recency, reinforcement) unless *record_access* is False — for looking
+        without changing future rankings (evaluations, viewers).
 
         Time: by default only **current** memories are returned — not ones
         superseded by a newer memory, past their ``valid_until`` or before
@@ -520,9 +600,11 @@ class ZettelMemory:
             fallback = self._keyword_search(query, limit, namespace, content_type, visible)
             return self._reveal_results(fallback)
 
-        # Score = similarity * importance * recency * connection_boost
-        results: list[SearchResult] = []
+        # Score = relevance + spread x (importance, recency, links); see Ranking
+        if self.reranker is not None:
+            raw_pairs = self._rerank(query, raw_pairs, namespace, content_type, visible, limit)
 
+        candidates: list[tuple[Zettel, float]] = []
         for zid, sim in raw_pairs:
             zettel = self._zettels.get(zid)
             if zettel is None:
@@ -533,14 +615,20 @@ class ZettelMemory:
                 continue
             if not visible(zettel):
                 continue
+            if sim >= min_score:
+                candidates.append((zettel, float(sim)))
 
-            recency = 1.0 / (1.0 + (now - zettel.accessed_at) / 86400)  # decay over days
-            conn_boost = 1.0 + 0.1 * min(len(zettel.connections), 10)  # cap boost at 2x
-            importance = self._effective_importance(zettel, now)
-            score = sim * importance * (0.7 + 0.3 * recency) * conn_boost
-
-            if score >= min_score:
-                results.append(SearchResult(zettel=zettel, score=score))
+        top = sorted((s for _, s in candidates), reverse=True)[:RANK_SPREAD_TOP]
+        # floor: with exact ties (std 0) importance and recency still decide
+        spread = max(float(np.std(top)), 1e-3 * top[0]) if top else 0.0
+        results: list[SearchResult] = []
+        for zettel, sim in candidates:
+            adj = self.ranking.adjustment(
+                self._effective_importance(zettel, now),
+                (now - zettel.accessed_at) / 86400,
+                len(zettel.connections),
+            )
+            results.append(SearchResult(zettel=zettel, score=sim + spread * adj))
 
         results.sort(key=lambda r: r.score, reverse=True)
 
@@ -549,13 +637,38 @@ class ZettelMemory:
             return self._reveal_results(fallback)
 
         # Mark accessed (and reinforce retrieved memories, if enabled)
-        for r in results[:limit]:
+        for r in results[:limit] if record_access else ():
             r.zettel.access_count += 1
             r.zettel.accessed_at = now
             if self.reinforcement:
                 r.zettel.importance = min(1.0, r.zettel.importance + self.reinforcement)
 
         return self._reveal_results(results[:limit])
+
+    def _rerank(self, query, raw_pairs, namespace, content_type, visible, limit):
+        """Rescore the best visible candidates with the reranker; they replace
+        the backend's list (the rest would never outrank them anyway)."""
+        depth = max(self.rerank_depth, limit)
+        cands: list[Zettel] = []
+        for zid, _sim in raw_pairs:
+            z = self._zettels.get(zid)
+            if z is None or (namespace is not None and z.namespace != namespace):
+                continue
+            if content_type is not None and z.content_type != content_type:
+                continue
+            if not visible(z):
+                continue
+            cands.append(z)
+            if len(cands) >= depth:
+                break
+        if not cands:
+            return raw_pairs
+        try:
+            scores = self.reranker.rerank(query, [z.index_text for z in cands])
+        except Exception as exc:  # noqa: BLE001 - a failing reranker must not break search
+            logger.warning("reranker failed (%s); using first-stage scores", exc)
+            return raw_pairs
+        return [(z.id, float(sc)) for z, sc in zip(cands, scores)]
 
     @staticmethod
     def _visibility(
@@ -1535,6 +1648,10 @@ class ZettelMemory:
             "config": {
                 "max_zettels": self.max_zettels,
                 "connection_threshold": self.connection_threshold,
+                "max_links": self.max_links,
+                "link_z": self.link_z,
+                "ranking": self.ranking.to_dict(),
+                "rerank_depth": self.rerank_depth,
                 "importance_half_life_days": self.importance_half_life_days,
                 "reinforcement": self.reinforcement,
             },
@@ -1633,8 +1750,16 @@ class ZettelMemory:
         backend = backend_from_dict(backend_data, embed_fn=embed_fn)
 
         mem = cls(
-            max_zettels=config.get("max_zettels", 5000),
-            connection_threshold=config.get("connection_threshold", 0.25),
+            max_zettels=config.get("max_zettels", 20000),
+            # a store saved before max_links existed only carries the old
+            # defaults (a fixed 0.25, no cap): it gets the new link rule
+            connection_threshold=(
+                config.get("connection_threshold") if "max_links" in config else None
+            ),
+            max_links=config.get("max_links", 10),
+            link_z=config.get("link_z", 2.0),
+            ranking=Ranking(**config["ranking"]) if config.get("ranking") else None,
+            rerank_depth=config.get("rerank_depth", 30),
             backend=backend,
             camouflage=camouflage,
             importance_half_life_days=config.get("importance_half_life_days"),
@@ -1813,11 +1938,35 @@ class ZettelMemory:
         Links are only created within the new zettel's namespace — similarity
         across namespaces must never leak into the graph.
         """
-        similar = self._backend.find_similar(new_zettel.index_text, self.connection_threshold)
+        cut = self.connection_threshold
+        candidates: list[tuple[str, float]] | None = None
+        if cut is None:
+            # "unusually similar here": at least mean + link_z std of the new
+            # memory's similarities to the store. Vectorised when the backend
+            # can; with too few memories for a spread, the backend's fixed cut.
+            vec = getattr(self._backend, "similarity_vector", None)
+            got = vec(new_zettel.index_text) if vec is not None else None
+            if got is not None and len(got[0]) >= AUTO_LINK_MIN_MEMORIES:
+                ids, sims = got
+                sims = np.asarray(sims, dtype=np.float64)
+                cut = max(float(sims.mean() + self.link_z * sims.std()), 1e-9)
+                candidates = [(ids[i], float(sims[i])) for i in np.nonzero(sims >= cut)[0]]
+            else:
+                cut = float(getattr(self._backend, "link_threshold", 0.25))
+        if candidates is None:
+            candidates = self._backend.find_similar(new_zettel.index_text, cut)
+        similar = [
+            (zid, sim)
+            for zid, sim in candidates
+            if (z := self._zettels.get(zid)) is not None and z.namespace == new_zettel.namespace
+        ]
+        if not similar:
+            return
+        similar.sort(key=lambda p: p[1], reverse=True)
+        if self.max_links is not None:
+            similar = similar[: self.max_links]
         for zid, _sim in similar:
-            existing = self._zettels.get(zid)
-            if existing is None or existing.namespace != new_zettel.namespace:
-                continue
+            existing = self._zettels[zid]
             new_zettel.connections.add(zid)
             existing.connections.add(new_zettel.id)
 
@@ -1905,6 +2054,11 @@ class ZettelMemory:
 # Graph export helpers (module-level; no ZettelMemory state needed)
 # ------------------------------------------------------------------
 
+
+# Auto linking (connection_threshold=None) needs this many memories in the
+# namespace before a mean/std of similarities means anything; below it, the
+# backend's fixed link_threshold applies.
+AUTO_LINK_MIN_MEMORIES = 20
 
 # How much an outdated memory (superseded or expired) counts, relative to a
 # current one, when choosing what to evict or prune: history is kept while

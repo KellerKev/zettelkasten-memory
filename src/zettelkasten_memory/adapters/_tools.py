@@ -38,15 +38,16 @@ def build_backend(
     account: str | None = None,
     base_url: str | None = None,
     compression: bool = False,
-    backend_type: str = "embedding",
+    backend_type: str = "hybrid",
     faiss_index: str = "flat",
 ):
     """Construct a search backend from server options.
 
     *backend_type* selects how the provider's embeddings are indexed:
 
-    - ``"embedding"`` (default): brute-force in-memory ``EmbeddingBackend``.
-    - ``"hybrid"``: ``HybridBackend`` fusing TF-IDF + embeddings (RRF).
+    - ``"hybrid"`` (default): ``HybridBackend`` fusing TF-IDF + embeddings
+      (RRF); measured best first stage on LoCoMo (see the guide).
+    - ``"embedding"``: brute-force in-memory ``EmbeddingBackend``.
     - ``"faiss"``: ``FaissBackend`` (``faiss_index`` = ``"flat"``|``"hnsw"``).
 
     With no provider (``tfidf``/None) a plain ``TfidfBackend`` is returned and
@@ -68,10 +69,6 @@ def build_backend(
 
     embed_fn = get_provider(provider, **kwargs)
 
-    if backend_type == "hybrid":
-        from zettelkasten_memory.backends import HybridBackend
-
-        return HybridBackend(embed_fn=embed_fn)
     if backend_type == "faiss":
         from zettelkasten_memory.backends import FaissBackend
 
@@ -82,8 +79,26 @@ def build_backend(
         from zettelkasten_memory.compression import TurboQuantCompressor
 
         compressor = TurboQuantCompressor()
+    embedding = EmbeddingBackend(embed_fn=embed_fn, compressor=compressor)
+    if backend_type == "hybrid":
+        from zettelkasten_memory.backends import HybridBackend
 
-    return EmbeddingBackend(embed_fn=embed_fn, compressor=compressor)
+        return HybridBackend(embedding=embedding)
+    return embedding
+
+
+def build_reranker(name: str | None, model: str | None = None, base_url: str | None = None):
+    """A reranker from server options (None: no reranking)."""
+    if not name or name == "none":
+        return None
+    from zettelkasten_memory.rerank import get_reranker
+
+    kwargs: dict[str, Any] = {}
+    if model:
+        kwargs["model"] = model
+    if base_url:
+        kwargs["base_url"] = base_url
+    return get_reranker(name, **kwargs)
 
 
 _embed_fn_of = embed_fn_of  # kept for callers of the old private name
@@ -94,6 +109,8 @@ def build_memory(
     backend=None,
     *,
     camouflage=None,
+    reranker=None,
+    rerank_depth: int | None = None,
 ) -> ZettelMemory:
     """Create (or load) the ZettelMemory instance a server operates on.
 
@@ -120,17 +137,40 @@ def build_memory(
             for attr, value in size_kwargs.items():
                 setattr(mem, attr, value)
             if backend is not None and type(mem._backend) is not type(backend):
-                # the store was saved with another kind of index: use the
-                # configured one and index everything again
-                mem._backend = backend
-                mem._backend.needs_rebuild = True
-            return mem
+                from zettelkasten_memory.backends import HybridBackend
+
+                if isinstance(backend, HybridBackend) and isinstance(mem._backend, EmbeddingBackend):
+                    # an embedding store, now served hybrid (the default since
+                    # 0.11): keep its vectors, build only the local keyword half
+                    mem._backend = HybridBackend(
+                        embedding=mem._backend,
+                        tfidf_weight=backend.tfidf_weight,
+                        embedding_weight=backend.embedding_weight,
+                        rrf_k=backend.rrf_k,
+                    )
+                    mem._backend._tfidf.needs_rebuild = True
+                else:
+                    # another kind of index: use the configured one and index
+                    # everything again
+                    mem._backend = backend
+                    mem._backend.needs_rebuild = True
+            return _with_reranker(mem, reranker, rerank_depth)
         except FileNotFoundError:
             logger.info("no store at %s, starting fresh", persist_path)
         except (json.JSONDecodeError, KeyError, ValueError, OSError) as exc:
             raise RuntimeError(f"corrupt or unreadable memory store at {persist_path}") from exc
 
-    return ZettelMemory(backend=backend, camouflage=camouflage, **size_kwargs)
+    return _with_reranker(
+        ZettelMemory(backend=backend, camouflage=camouflage, **size_kwargs), reranker, rerank_depth
+    )
+
+
+def _with_reranker(mem: ZettelMemory, reranker, rerank_depth: int | None) -> ZettelMemory:
+    if reranker is not None:
+        mem.reranker = reranker
+    if rerank_depth:
+        mem.rerank_depth = int(rerank_depth)
+    return mem
 
 
 def persist_memory(
