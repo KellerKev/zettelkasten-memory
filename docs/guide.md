@@ -99,6 +99,57 @@ mem.delete(z.id)       # removes zettel and cleans up all links
 print(mem.stats)       # {"total_zettels": ..., "total_connections": ..., ...}
 ```
 
+### Erasing what a person wrote, or what mentions them
+
+```python
+mem.delete_where(author="u-anna")                        # dry run: what would go
+mem.delete_where(author="u-anna", dry_run=False)         # what she wrote
+mem.delete_where(contains="anna@example.com", dry_run=False)  # what mentions her
+```
+
+Filters combine (`author`, `contains`, `metadata`, `tags`) and are scoped to a
+namespace (`namespace=None` spans all). `contains` is case-insensitive and,
+with a camouflage codec, is tokenized the same way stored content was, so an
+email address matches the token that replaced it at rest.
+
+What a delete removes, and when: the memory, every link to it and its row in
+the search index (its embedding vector) go at once, so it cannot be found,
+linked to or written out again. On disk it is gone with the next `save()` (the
+servers save after every change). With a journal enabled, the journal records
+that carried it are rewritten without it straight away. The servers expose
+this as the `memory_erase` tool.
+
+### Several agents, one store
+
+Two editor sessions each starting an MCP server on the same file, a LangGraph
+worker and a CLI, three crews: each process holds its own copy in memory, and
+without coordination the last one to save silently wipes out what the others
+wrote. Wrap each change in a transaction instead:
+
+```python
+with mem.transaction("memory.json"):
+    mem.add("decided to use Postgres")
+```
+
+A transaction holds the store's lock (an OS file lock on `memory.json.lock`),
+re-reads the file if another process changed it, and saves on the way out if
+anything was added or deleted. The MCP and SMCP servers and the LangGraph and
+CrewAI adapters do this for every call, so they can share a store. Saves are
+atomic (a uniquely named temp file, fsynced, then renamed; the file is created
+`0600`).
+
+Without a transaction, `save()` still refuses to overwrite: if this instance
+has read or written the file before and someone else has changed it since, it
+raises `StoreConflictError` (pass `force=True` to overwrite anyway).
+`StoreLockedError` means another process held the lock for longer than the
+timeout (30 s by default). Within one process, `ZettelMemory` is thread-safe:
+its methods hold a re-entrant lock. Access statistics (counts, recency) that
+were not yet saved are dropped when a transaction re-reads a changed file.
+
+The lock is advisory and local: it coordinates processes on one machine (or
+one filesystem with working `flock`, which rules out many network shares). For
+agents on several machines, run one SMCP server and point them all at it.
+
 ### Async (for async agent frameworks)
 
 `aadd`, `asearch`, and `aget_context` mirror their sync counterparts but run in
@@ -194,9 +245,17 @@ the store, so a reload restores the hybrid config and vectors.
 |---|---|---|---|
 | `TfidfBackend` | scikit-learn TF-IDF + cosine similarity | Keyword matching only | None |
 | `EmbeddingBackend` | Embedding vectors + normalised dot product | Full semantic search | An embedding provider or function |
-| `EmbeddingBackend` + `TurboQuantCompressor` | Same, with compressed storage | Full semantic, <2% recall loss | Provider + `compressor=` flag |
+| `EmbeddingBackend` + `TurboQuantCompressor` | Same, vectors stored ~7.7x smaller than float32 | Full semantic; ranking approximate after a reload (see [Vector Compression](#vector-compression)) | Provider + `compressor=` flag |
 | `HybridBackend` | TF-IDF + embeddings fused with reciprocal rank fusion | Keyword **and** semantic | An embedding provider or function |
 | `FaissBackend` | Embeddings in a FAISS index (exact `flat` or approximate `hnsw`) | Full semantic, scales to large stores | Provider/function + `pip install ...[faiss]` |
+
+All built-in backends are maintained **incrementally**: storing a memory embeds
+that one text once (the vector that found its links becomes its row), deleting
+one drops its row, and loading a store with a journal embeds only the memories
+the saved index lacks. Nothing re-embeds the whole store except switching to another backend
+or embedding model. (TF-IDF refits its small in-memory index after a change;
+that needs no API calls.) FAISS `hnsw` cannot delete in place, so a delete
+rebuilds the graph from the stored vectors: O(n), but no embedding calls.
 
 ### FAISS Backend (scale)
 
@@ -266,24 +325,29 @@ mem = ZettelMemory(backend=EmbeddingBackend(embed_fn=embed_fn))
 
 The compression layer is inspired by the **TurboQuant** family of algorithms used in research on KV-cache compression for large language models (papers like [KV-Quant](https://arxiv.org/abs/2401.18079) and [KIVI](https://arxiv.org/abs/2402.02750)). These techniques were originally designed to compress the Key/Value attention tensors inside transformer models to reduce GPU memory during inference.
 
-We apply the **same core algorithms** — PolarQuant and QJL — to a different problem: compressing the **embedding vectors stored in the zettelkasten memory**. The math is identical, but instead of compressing KV tensors on a GPU, we compress embedding vectors in a NumPy array on the CPU.
+We borrow the first stage of that recipe to compress a different thing: the **embedding vectors stored in the zettelkasten memory**, in a NumPy array on the CPU.
 
 ### How it works
 
-The `TurboQuantCompressor` uses a two-stage approach:
+`TurboQuantCompressor` rotates each vector by a fixed random orthogonal matrix (data-oblivious, seeded, no training) and then quantizes it to 4-bit codes between its own minimum and maximum. The rotation spreads each vector's energy evenly over the coordinates, so one scale per vector quantizes them all well. Two codes share a byte; a vector costs `ceil(dim / 2)` bytes plus 8 bytes for its minimum and scale.
 
-1. **PolarQuant** — A random orthogonal rotation (data-oblivious, no training needed) followed by scalar quantization to 4-bit integers. The rotation spreads information evenly across dimensions so per-dimension quantization loses minimal information.
+Queries stay at **full precision** and are scored against the dequantized codes (asymmetric dot product).
 
-2. **QJL 1-bit residual** — The quantization error is projected through a random matrix, and only the **sign** of each projection is stored (1 bit each). This captures the direction of the residual error and allows partial correction during search.
+Earlier versions also stored a 1-bit QJL residual and added a correction at query time. Measured, it lowered recall slightly (0.794 vs 0.807 top-10 overlap on the data below), so it is no longer stored or applied. Older stores still load; their codes are packed on load and the residual bits are ignored.
 
-Queries stay at **full precision**. The search uses asymmetric dot product — the full-precision query is compared against the compressed database vectors. This preserves ranking quality with measured **<2% recall loss** in our test suite.
+### What this means in practice (measured)
 
-### What this means in practice
+| Dimensions | float32 per vector | compressed | ratio vs float32 | vs the float16 a store keeps without compression |
+|---|---|---|---|---|
+| 128 | 512 B | 72 B | 7.1x | 3.6x |
+| 384 | 1,536 B | 200 B | 7.7x | 3.8x |
+| 768 (nomic-embed-text) | 3,072 B | 392 B | 7.8x | 3.9x |
+| 1536 | 6,144 B | 776 B | 7.9x | 4.0x |
 
-- **Storage:** Embedding vectors go from `n × dim × 4 bytes` (float32) down to roughly `n × dim × 1 byte` (4-bit codes) plus small overhead for residuals and scales. For 768-dim vectors (nomic-embed-text), that's roughly 3-4x smaller files.
-- **Startup:** Compressed vectors load faster from disk — less data to read.
-- **Search quality:** Nearly identical ranking to full-precision search.
-- **No training:** Works on any vectors from any model. No codebook fitting, no calibration data.
+- **Ranking:** on 3,000 clustered synthetic unit vectors, about **80%** of the exact top 10 is in the compressed top 10, and the exact top 10 was always inside the compressed top 50. Dense clusters are a hard case and real embeddings usually spread more, but treat compressed scores as approximate. `tests/test_compression.py` re-measures both the ratios and this overlap.
+- **When it applies:** while a session still holds the full vectors (it embedded them itself), search scores with those, exactly. After a reload only the compressed copy exists, and search and auto-linking use it.
+- **Use it for:** large stores where file size and memory matter more than the last few percent of ranking quality. For small stores, leave it off.
+- **No training:** works on any vectors from any model. No codebook fitting, no calibration data.
 
 ### This is NOT an LLM KV cache
 
@@ -294,8 +358,8 @@ To be clear: this does not compress the KV cache inside an LLM's transformer lay
 ```python
 from zettelkasten_memory import ZettelMemory, EmbeddingBackend, TurboQuantCompressor
 
-compressor = TurboQuantCompressor()           # defaults: 4-bit, 64 projection dims
-compressor = TurboQuantCompressor(n_bits=4, proj_dim=128, seed=42)  # custom
+compressor = TurboQuantCompressor()           # defaults: 4-bit codes, seed 42
+compressor = TurboQuantCompressor(n_bits=8)   # 1 byte per code: closer ranking, ~2x larger
 
 # Attach to any embedding backend
 backend = EmbeddingBackend.from_provider("ollama", compressor=compressor)
@@ -304,7 +368,7 @@ backend = EmbeddingBackend(embed_fn=my_embed_fn, compressor=compressor)
 
 mem = ZettelMemory(backend=backend)
 mem.add("The project uses FastAPI")
-mem.save("memory.json")  # compressed vectors persisted — much smaller file
+mem.save("memory.json")  # compressed vectors persisted: ~3.9x smaller than float16 at 768 dims
 ```
 
 Via the MCP server:
@@ -457,7 +521,7 @@ process listings and shell history). API keys come from `OPENAI_API_KEY`,
 `COHERE_API_KEY`, `VOYAGE_API_KEY`, `SNOWFLAKE_PAT_TOKEN`, `MALGRA_API_KEY` /
 `MALGRA_AGENT_JWT`.
 
-This exposes eight tools to Claude:
+This exposes these tools to Claude:
 
 | Tool | Description |
 |---|---|
@@ -471,13 +535,19 @@ This exposes eight tools to Claude:
 | `memory_graph` | The link graph and the most used memories, as data for a viewer (read-only) |
 | `memory_reflect` | Gather what memory knows about a topic (context + top memories) to summarize |
 | `memory_prune` | Find (and optionally delete) stale, low-value memories — dry run by default |
+| `memory_erase` | Erase what someone wrote (`written_by`) or what mentions them (`contains`), with their links — dry run by default |
+
+Every call holds the store file's lock, re-reads the file if another process
+wrote it and saves if it changed anything, so several MCP servers (one per
+editor session, say) can share one store without losing each other's writes.
+See [Several agents, one store](#several-agents-one-store).
 
 ---
 
 ## SMCP Server (secure, multi-tenant)
 
 The stdio MCP server trusts the local process — fine for a personal Claude Code
-setup, wrong for anything networked. The **SMCP server** exposes the same eight tools
+setup, wrong for anything networked. The **SMCP server** exposes the same tools
 over SMCP v3: a WebSocket channel where every payload is Fernet-encrypted and
 HMAC-signed (keys derived from a shared secret via PBKDF2-600k + HKDF), clients
 authenticate with an API key, and the server issues short-lived HS256 JWTs
@@ -516,7 +586,7 @@ shared channel secret.
 | `ZETTEL_SMCP_JWT_SECRET` | JWT signing secret, independent of the channel key | required for multi-namespace; else random per-process |
 | `ZETTEL_SMCP_DELEGATE_KEYS` | keys of trusted front ends (a gateway that authenticates its callers) that may name the `namespace` and the `author` of each call | none |
 | `ZETTEL_SMCP_ADMIN_KEYS` | keys that may also delete in a protected namespace (each is a delegate) | none |
-| `ZETTEL_SMCP_PROTECTED_NAMESPACES` | namespaces only an admin key may delete from (`memory_delete`, `memory_clear`, `memory_prune` without `dry_run`): what a whole team shares. A store that contains personal data (email address, phone number, card number) is refused there | none |
+| `ZETTEL_SMCP_PROTECTED_NAMESPACES` | namespaces only an admin key may delete from (`memory_delete`, `memory_clear`, `memory_prune` and `memory_erase` without `dry_run`): what a whole team shares. A store that contains personal data (email address, phone number, card number) is refused there | none |
 | `ZETTEL_SMCP_NAMESPACE_CAP` | most memories an ordinary namespace keeps; beyond it, its own least valuable are forgotten (nobody else's) | `0` (no cap) |
 | `ZETTEL_SMCP_PROTECTED_CAP` | most memories a protected namespace takes; when full a store is refused and nothing is forgotten | `0` (no cap) |
 | `ZETTEL_SMCP_KDF_SALT` | per-deployment KDF salt (match clients) | `malgra-tunnel-v3` |
@@ -779,7 +849,8 @@ Without either, embedding tests skip and the TF-IDF suite still runs fully.
 Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
-- ~~**Vector compression**~~ ✅ — TurboQuant (PolarQuant + QJL) for 3-8x smaller stored vectors
+- ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
+- ~~**Erasure and concurrent writers**~~ ✅ — deletes drop vectors and journal copies at once, `delete_where`/`memory_erase` by author or mention; cross-process store lock with re-read-on-change transactions; incremental embedding
 - ~~**Embedding persistence**~~ ✅ — vectors saved/loaded without re-embedding
 - ~~**MCP server provider support**~~ ✅ — `--provider`, `--compress` flags
 - ~~**Encryption at rest**~~ ✅ — AES-256-GCM envelope, env-only keys, key rotation

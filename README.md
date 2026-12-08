@@ -39,10 +39,10 @@ flowchart LR
 | Area | What it provides |
 |---|---|
 | **Security** | AES-256-GCM encryption at rest, deterministic personal-data tokenization (AES-SIV), storage-level namespace isolation, provenance-tagged context |
-| **Backends** | TF-IDF (no API keys), embeddings, hybrid, and FAISS for scale; optional vector compression |
+| **Backends** | TF-IDF (no API keys), embeddings, hybrid, and FAISS for scale, all updated incrementally (one embedding per stored memory); optional vector compression (about 7.7x smaller than float32, measured) |
 | **Embedding providers** | Ollama and sentence-transformers locally; OpenAI, Snowflake Cortex, Cohere and Voyage AI as services |
 | **Integrations** | an MCP server for Claude Code, a multi-tenant SMCP server that accepts federated requests with delegation chains, CrewAI and LangGraph adapters |
-| **Memory management** | importance decay and reinforcement, eviction, streaming persistence, consolidation and graph visualisation |
+| **Memory management** | importance decay and reinforcement, eviction, streaming persistence, consolidation and graph visualisation; erasure of what a person wrote or what mentions them (links and vectors included); several agents and processes sharing one store without losing writes |
 
 ## Quick start
 

@@ -70,14 +70,13 @@ class ZettelStorage:
         if agent:
             tags.add(f"agent:{agent}")
 
-        self._mem.add(content, metadata=metadata or {}, tags=tags)
-
-        if self._persist_path:
-            self._mem.save(self._persist_path)
+        with self._session():
+            self._mem.add(content, metadata=metadata or {}, tags=tags)
 
     def search(self, query: str, limit: int = 3, score_threshold: float = 0.0) -> list[dict]:
         """Search memory. Called by CrewAI before task execution for context."""
-        results = self._mem.search(query, limit=limit, min_score=score_threshold)
+        with self._session():
+            results = self._mem.search(query, limit=limit, min_score=score_threshold)
         return [
             {
                 "context": r.zettel.content,
@@ -89,6 +88,14 @@ class ZettelStorage:
 
     def reset(self) -> None:
         """Clear all memory."""
-        self._mem = ZettelMemory(max_zettels=self._mem.max_zettels)
+        with self._session():
+            self._mem._delete_many(list(self._mem._zettels), namespace=None)
+            if self._persist_path:
+                self._mem.save(self._persist_path)
+
+    def _session(self):
+        """With a store file: hold its lock, re-read it if another process
+        (another crew) wrote it, save at the end if anything changed."""
         if self._persist_path:
-            self._mem.save(self._persist_path)
+            return self._mem.transaction(self._persist_path)
+        return self._mem._lock

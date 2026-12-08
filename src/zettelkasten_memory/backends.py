@@ -9,6 +9,17 @@ future approach) without touching the rest of the system.
 Built-in backends:
     - ``TfidfBackend``      – scikit-learn TF-IDF (default, zero-config)
     - ``EmbeddingBackend``   – bring-your-own embedding function
+    - ``HybridBackend``      – TF-IDF + embeddings fused by reciprocal rank
+    - ``FaissBackend``       – embeddings in a FAISS flat or HNSW index
+
+Incremental maintenance (optional part of the protocol): a backend that has
+``add(ids, texts)``, ``remove(ids)`` and ``indexed_ids()`` is kept up to date
+row by row, so storing one memory embeds one text instead of the whole store,
+and deleting one drops its vector at once (it is not left in the index, nor
+written to disk by the next save). ``remove`` always drops rows, even while
+the index is marked stale; ``add`` does nothing while it is stale, because
+the pending rebuild will index everything anyway. All built-in backends
+implement it; a backend without it is rebuilt after every change, as before.
 """
 
 from __future__ import annotations
@@ -118,6 +129,28 @@ class TfidfBackend:
         except ValueError:
             self._vectors = None
 
+    # TF-IDF weights depend on the whole corpus (document frequencies), so a
+    # change is a refit; it is cheap and local (no embedding calls) and the
+    # fitted index is never persisted.
+    def add(self, ids: list[str], texts: list[str]) -> None:
+        if ids:
+            self._dirty = True
+
+    def remove(self, ids: list[str]) -> None:
+        drop = set(ids)
+        if not drop or not (drop & set(self._id_order)):
+            return
+        keep = [i for i, zid in enumerate(self._id_order) if zid not in drop]
+        if self._vectors is not None and self._vectors.shape[0] == len(self._id_order):
+            self._vectors = self._vectors[keep]  # gone at once; the refit follows
+        else:
+            self._vectors = None
+        self._id_order = [self._id_order[i] for i in keep]
+        self._dirty = True
+
+    def indexed_ids(self) -> list[str]:
+        return list(self._id_order)
+
     def query(self, text: str) -> list[tuple[str, float]]:
         if self._vectors is None or len(self._id_order) == 0:
             return []
@@ -223,6 +256,10 @@ class EmbeddingBackend:
         self._compressed: CompressedVectors | None = None
         self._id_order: list[str] = []
         self._dirty = True
+        # the last text embedded as a query: storing a memory first probes for
+        # links with its text, then appends that same vector instead of
+        # embedding the text a second time
+        self._last_query: tuple[str, np.ndarray] | None = None
 
     # -- convenience constructor ------------------------------------
 
@@ -272,90 +309,119 @@ class EmbeddingBackend:
                 "provided. Pass embed_fn when constructing or loading."
             )
 
+        self._vectors = self._embed(texts)
+        self._compressed = (
+            self._compressor.compress(self._vectors) if self._compressor is not None else None
+        )
+        self._dirty = False
+
+    def _embed(self, texts: list[str]) -> np.ndarray:
+        """Embed *texts* in batches, L2-normalised (dot product == cosine)."""
         embeddings: list[np.ndarray] = []
         for start in range(0, len(texts), self.batch_size):
             batch = texts[start : start + self.batch_size]
-            embeddings.append(np.asarray(self._embed_fn(batch)))
-        self._vectors = np.vstack(embeddings)
-        # L2-normalise so dot product == cosine similarity
-        norms = np.linalg.norm(self._vectors, axis=1, keepdims=True)
+            arr = np.asarray(self._embed_fn(batch), dtype=np.float32)  # type: ignore[misc]
+            embeddings.append(arr.reshape(len(batch), -1))
+        vectors = np.vstack(embeddings)
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         norms = np.where(norms == 0, 1, norms)
-        self._vectors = self._vectors / norms
+        return vectors / norms
 
-        # Compress if compressor is available
+    def _active_compressor(self) -> TurboQuantCompressor:
         if self._compressor is not None:
-            self._compressed = self._compressor.compress(self._vectors)
-        else:
-            self._compressed = None
+            return self._compressor
+        c = self._compressed
+        return TurboQuantCompressor(
+            n_bits=c.n_bits if c is not None else 4,
+            seed=c.rotation_seed if c is not None else 42,
+        )
 
-        self._dirty = False
+    # -- incremental maintenance -------------------------------------
+
+    def add(self, ids: list[str], texts: list[str]) -> None:
+        """Embed and append *ids* (replacing any already indexed). Does
+        nothing while the index is stale: the pending rebuild covers them."""
+        if not ids or self._dirty:
+            return
+        if self._embed_fn is None:
+            raise RuntimeError("EmbeddingBackend.add requires embed_fn")
+        present = set(ids) & set(self._id_order)
+        if present:
+            self.remove(list(present))
+        last = self._last_query
+        if len(texts) == 1 and last is not None and last[0] == texts[0]:
+            vecs = last[1]
+        else:
+            vecs = self._embed(texts)
+        empty = not self._id_order
+        if self._vectors is not None or empty:
+            self._vectors = (
+                vecs if empty or self._vectors is None else np.vstack([self._vectors, vecs])
+            )
+        if self._compressed is not None or (empty and self._compressor is not None):
+            new = self._active_compressor().compress(vecs)
+            self._compressed = (
+                new if empty or self._compressed is None else self._compressed.concat(new)
+            )
+        self._id_order.extend(ids)
+
+    def remove(self, ids: list[str]) -> None:
+        """Drop the rows of *ids* — always, even while the index is stale, so
+        a deleted memory's vector neither answers queries nor reaches disk."""
+        drop = set(ids)
+        if not drop or not (drop & set(self._id_order)):
+            return
+        keep = [i for i, zid in enumerate(self._id_order) if zid not in drop]
+        rows = np.asarray(keep, dtype=np.int64)
+        n = len(self._id_order)
+        if self._vectors is not None:
+            if self._vectors.shape[0] == n:
+                self._vectors = self._vectors[rows]
+            else:  # out of step with the ids: drop it rather than keep stale rows
+                self._vectors, self._dirty = None, True
+        if self._compressed is not None:
+            if self._compressed.n_vectors == n:
+                self._compressed = self._compressed.take(rows)
+            else:
+                self._compressed, self._dirty = None, True
+        self._id_order = [self._id_order[i] for i in keep]
+
+    def indexed_ids(self) -> list[str]:
+        return list(self._id_order)
+
+    # -- scoring ------------------------------------------------------
+
+    def _similarities(self, text: str) -> np.ndarray | None:
+        """Cosine similarity of *text* to every indexed row: exact while the
+        full vectors are in memory, from the compressed codes when only those
+        exist (after loading a compressed store). None when nothing can be
+        scored (empty index or no embed_fn)."""
+        if not self._id_order or self._embed_fn is None:
+            return None
+        if self._vectors is None and self._compressed is None:
+            return None
+        if self._last_query is not None and self._last_query[0] == text:
+            q_vec = self._last_query[1]
+        else:
+            q_vec = self._embed([text])
+            self._last_query = (text, q_vec)
+        if self._vectors is not None:
+            return (self._vectors @ q_vec[0]).astype(np.float32)
+        return self._active_compressor().asymmetric_search(q_vec, self._compressed)
 
     def query(self, text: str) -> list[tuple[str, float]]:
-        if self._id_order and self._vectors is None and self._compressed is not None:
-            return self._query_compressed(text)
-        if self._vectors is None or len(self._id_order) == 0:
+        sims = self._similarities(text)
+        if sims is None:
             return []
-        if self._embed_fn is None:
-            return []
-        q_vec = np.asarray(self._embed_fn([text]))
-        norm = np.linalg.norm(q_vec)
-        if norm > 0:
-            q_vec = q_vec / norm
-
-        if self._compressed is not None and self._compressor is not None:
-            sims = self._compressor.asymmetric_search(q_vec, self._compressed)
-        else:
-            sims = (self._vectors @ q_vec.T).flatten()
-
-        pairs = [
-            (self._id_order[i], float(sims[i])) for i in range(len(self._id_order)) if sims[i] > 0.0
-        ]
-        pairs.sort(key=lambda x: x[1], reverse=True)
-        return pairs
-
-    def _query_compressed(self, text: str) -> list[tuple[str, float]]:
-        """Query using only compressed vectors (no full-precision vectors loaded)."""
-        if self._embed_fn is None or self._compressed is None:
-            return []
-        q_vec = np.asarray(self._embed_fn([text]))
-        norm = np.linalg.norm(q_vec)
-        if norm > 0:
-            q_vec = q_vec / norm
-
-        compressor = self._compressor or TurboQuantCompressor.from_dict(
-            {
-                "n_bits": 4,
-                "proj_dim": self._compressed.proj_dim,
-                "seed": 42,
-            }
-        )
-        sims = compressor.asymmetric_search(q_vec, self._compressed)
-        pairs = [
-            (self._id_order[i], float(sims[i])) for i in range(len(self._id_order)) if sims[i] > 0.0
-        ]
+        pairs = [(self._id_order[i], float(s)) for i, s in enumerate(sims) if s > 0.0]
         pairs.sort(key=lambda x: x[1], reverse=True)
         return pairs
 
     def find_similar(self, text: str, threshold: float) -> list[tuple[str, float]]:
-        if self._vectors is None or len(self._id_order) == 0:
+        sims = self._similarities(text)
+        if sims is None:
             return []
-        if self._embed_fn is None:
-            return []
-        q_vec = np.asarray(self._embed_fn([text]))
-        norm = np.linalg.norm(q_vec)
-        if norm > 0:
-            q_vec = q_vec / norm
-
-        if self._compressed is not None and self._compressor is not None:
-            sims = self._compressor.asymmetric_search(q_vec, self._compressed)
-        else:
-            sims = (self._vectors @ q_vec.T).flatten()
-
-        return [
-            (self._id_order[i], float(sims[i]))
-            for i in range(len(self._id_order))
-            if float(sims[i]) >= threshold
-        ]
+        return [(self._id_order[i], float(s)) for i, s in enumerate(sims) if float(s) >= threshold]
 
     def extract_tags(self, text: str) -> set[str]:
         # Embeddings don't produce term-level importance, so fall back to
@@ -508,6 +574,18 @@ class HybridBackend:
         if self._embedding.needs_rebuild:
             self._embedding.build_index(ids, texts)
 
+    def add(self, ids: list[str], texts: list[str]) -> None:
+        self._tfidf.add(ids, texts)
+        self._embedding.add(ids, texts)
+
+    def remove(self, ids: list[str]) -> None:
+        self._tfidf.remove(ids)
+        self._embedding.remove(ids)
+
+    def indexed_ids(self) -> list[str]:
+        # the vectors are what is persisted and costly to rebuild
+        return self._embedding.indexed_ids()
+
     def _rrf(self, pairs: list[tuple[str, float]], weight: float) -> dict[str, float]:
         """Reciprocal-rank contribution of one backend's ranked results."""
         out: dict[str, float] = {}
@@ -619,6 +697,7 @@ class FaissBackend:
         self._id_order: list[str] = []
         self._dim: int | None = None
         self._dirty = True
+        self._last_query: tuple[str, np.ndarray] | None = None  # see EmbeddingBackend
 
     @classmethod
     def from_provider(cls, provider: str, **kwargs: Any) -> "FaissBackend":
@@ -661,7 +740,12 @@ class FaissBackend:
             # can't (re)embed without a function; keep any loaded index as-is
             self._dirty = False
             return
-        vecs = self._embed_norm(texts)
+        vecs = np.vstack(
+            [
+                self._embed_norm(texts[s : s + self.batch_size])
+                for s in range(0, len(texts), self.batch_size)
+            ]
+        )
         self._dim = int(vecs.shape[1])
         index = self._new_index(self._dim)
         index.add(vecs)
@@ -669,10 +753,57 @@ class FaissBackend:
         self._id_order = list(ids)
         self._dirty = False
 
+    # -- incremental maintenance -------------------------------------
+
+    def add(self, ids: list[str], texts: list[str]) -> None:
+        """Embed and add *ids* (replacing any already indexed); nothing while stale."""
+        if not ids or self._dirty:
+            return
+        if self._embed_fn is None:
+            raise RuntimeError("FaissBackend.add requires embed_fn")
+        present = set(ids) & set(self._id_order)
+        if present:
+            self.remove(list(present))
+        last = self._last_query
+        if len(texts) == 1 and last is not None and last[0] == texts[0]:
+            vecs = last[1]
+        else:
+            vecs = self._embed_norm(list(texts))
+        if self._index is None:
+            self._dim = int(vecs.shape[1])
+            self._index = self._new_index(self._dim)
+        self._index.add(vecs)
+        self._id_order.extend(ids)
+
+    def remove(self, ids: list[str]) -> None:
+        """Drop *ids* from the index, always. HNSW graphs cannot delete, so the
+        stored vectors are read back and the index rebuilt without them — no
+        embedding calls, and a deleted memory's vector never reaches disk."""
+        drop = set(ids)
+        if not drop or not (drop & set(self._id_order)):
+            return
+        keep = [i for i, zid in enumerate(self._id_order) if zid not in drop]
+        if self._index is not None and self._index.ntotal == len(self._id_order):
+            vecs = self._index.reconstruct_n(0, self._index.ntotal)
+            index = self._new_index(int(vecs.shape[1]))
+            if keep:
+                index.add(np.ascontiguousarray(vecs[keep]))
+            self._index = index
+        elif self._index is not None:  # out of step with the ids
+            self._index, self._dirty = None, True
+        self._id_order = [self._id_order[i] for i in keep]
+
+    def indexed_ids(self) -> list[str]:
+        return list(self._id_order)
+
     def _search(self, text: str, k: int) -> list[tuple[str, float]]:
         if self._index is None or not self._id_order or self._embed_fn is None:
             return []
-        q = self._embed_norm([text])
+        if self._last_query is not None and self._last_query[0] == text:
+            q = self._last_query[1]
+        else:
+            q = self._embed_norm([text])
+            self._last_query = (text, q)
         k = max(1, min(k, len(self._id_order)))
         scores, idxs = self._index.search(q, k)
         out: list[tuple[str, float]] = []
@@ -742,6 +873,18 @@ class FaissBackend:
 # ------------------------------------------------------------------
 # Registry — resolve backend type string to class
 # ------------------------------------------------------------------
+
+
+def embed_fn_of(backend: Any) -> EmbedFn | None:
+    """The embedding function a backend was built with (looking inside a
+    HybridBackend), or None. Needed to reload a store with the same function,
+    since a function cannot be saved with it."""
+    for obj in (backend, getattr(backend, "_embedding", None)):
+        fn = getattr(obj, "_embed_fn", None)
+        if fn is not None:
+            return fn
+    return None
+
 
 BACKEND_REGISTRY: dict[str, type] = {
     "tfidf": TfidfBackend,

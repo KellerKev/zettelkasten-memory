@@ -250,6 +250,7 @@ def test_discovery_requires_token(server, crypto):
         "memory_graph",
         "memory_reflect",
         "memory_prune",
+        "memory_erase",
     }
     assert caps["memory_store"]["auth_required"] is True
 
@@ -555,13 +556,16 @@ def test_a_protected_namespace_is_deleted_from_by_an_admin_key_only(crypto):
     # an ordinary key cannot say who wrote something, not even through the metadata
     call(plain, "memory_store", {"content": "mine", "author": "u-anna", "metadata": {"author": "u-anna"}})
     assert call(plain, "memory_graph", {})["result"]["nodes"][0]["author"] == ""
-    # the gateway's agents cannot delete from the team's memory, in any of the three ways
+    # the gateway's agents cannot delete from the team's memory, in any of the four ways
     for tool, params in (("memory_delete", {"memory_id": mid}), ("memory_clear", {"confirm": True}),
-                         ("memory_prune", {"dry_run": False, "min_importance": 1.0})):
+                         ("memory_prune", {"dry_run": False, "min_importance": 1.0}),
+                         ("memory_erase", {"dry_run": False, "written_by": "u-anna"})):
         err = call(gateway, tool, {**params, "namespace": "team"})["error"]
         assert "only the account's admins" in err
-    # a dry-run prune only looks, so it is allowed
+    # a dry-run prune or erase only looks, so it is allowed
     assert "error" not in call(gateway, "memory_prune", {"namespace": "team", "dry_run": True})
+    looked = call(gateway, "memory_erase", {"namespace": "team", "written_by": "u-anna"})["result"]
+    assert looked["dry_run"] and looked["ids"] == [mid]
     assert call(gateway, "memory_graph", {"namespace": "team"})["result"]["total"] == 2
     # ...but they still delete their own, unprotected memories
     own = call(gateway, "memory_store", {"content": "my note", "namespace": "u-anna"})["result"]["id"]

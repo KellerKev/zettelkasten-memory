@@ -1,7 +1,7 @@
 """SMCP server adapter — serve ZettelMemory tools over the authenticated,
-encrypted SMCP v3 channel.
+encrypted SMCP channel (version 3, and 4.0 when an identity key is set).
 
-Any SMCP v3 client (terminal agents, remote-execution agents, gateway tunnels)
+Any SMCP client (terminal agents, remote-execution agents, gateway tunnels)
 can consume this server; tools surface client-side as
 ``smcp__<node>__memory_store`` etc.  Namespace binding is derived from the
 authenticated identity: each API key maps to a namespace, the namespace is
@@ -83,6 +83,7 @@ from zettelkasten_memory.adapters.smcp_protocol import (
 )
 from zettelkasten_memory.camouflage import detect as detect_pii
 from zettelkasten_memory.core import ZettelMemory
+from zettelkasten_memory.storelock import StoreConflictError, StoreLockedError
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,9 @@ def _deletes(tool_name: str, parameters: dict[str, Any]) -> bool:
     unless an admin key makes it)."""
     if tool_name in ("memory_delete", "memory_clear"):
         return True
-    return tool_name == "memory_prune" and not bool(parameters.get("dry_run", True))
+    return tool_name in ("memory_prune", "memory_erase") and not bool(
+        parameters.get("dry_run", True)
+    )
 
 
 def _protocol_major(version: str) -> str:
@@ -303,7 +306,7 @@ class SMCPServerConfig:
 
 
 class ZettelSMCPServer:
-    """Serves the six memory tools over SMCP v3."""
+    """Serves the memory tools (``_tools.TOOL_SPECS``) over SMCP 3 and 4.0."""
 
     def __init__(
         self,
@@ -540,9 +543,15 @@ class ZettelSMCPServer:
             )
 
         try:
-            result = self._dispatch(tool_name, parameters, namespace, author)
+            # one call at a time against the store file: re-read it if another
+            # process wrote it, save on the way out if this call changed it
+            with _tools.session(self.memory, self.persist_path, self.encrypt):
+                result = self._dispatch(tool_name, parameters, namespace, author)
         except (ValueError, KeyError, TypeError) as exc:
             return self._error(message["id"], f"Tool execution failed: {exc}")
+        except (StoreLockedError, StoreConflictError) as exc:
+            logger.warning("store busy or changed underneath: %s", exc)
+            return self._error(message["id"], "Tool execution failed: the store is busy, try again")
 
         return self._reply(
             "tool_response",
@@ -670,6 +679,18 @@ class ZettelSMCPServer:
             if result.get("removed"):
                 self._persist()
             return result
+        if tool_name == "memory_erase":
+            result = _tools.erase(
+                mem,
+                params.get("written_by"),
+                params.get("contains"),
+                params.get("tags"),
+                bool(params.get("dry_run", True)),
+                namespace=namespace,
+            )
+            if result.get("deleted"):
+                self._persist()
+            return result
         raise KeyError(tool_name)
 
     def _persist(self) -> None:
@@ -680,7 +701,8 @@ class ZettelSMCPServer:
         """Save access metadata changed by reads since the last save. True if it saved."""
         if not self._reads_dirty or not self.persist_path:
             return False
-        self._persist()
+        with _tools.session(self.memory, self.persist_path, self.encrypt):
+            self._persist()
         return True
 
     async def _flush_loop(self) -> None:

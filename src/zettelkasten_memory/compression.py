@@ -1,16 +1,30 @@
 """
-TurboQuant vector compression for EmbeddingBackend.
+TurboQuant-style vector compression for EmbeddingBackend.
 
-Compresses stored embedding vectors 6-8x using a two-stage approach:
+Each vector is rotated by a fixed random orthogonal matrix (data-oblivious,
+seeded) and then scalar-quantized per vector to ``n_bits`` levels between its
+own minimum and maximum. With the default 4 bits two codes share a byte, so a
+vector costs ``ceil(dim / 2)`` bytes plus 8 bytes for its minimum and scale.
+The query stays at full precision and is scored against the dequantized codes
+(asymmetric dot product).
 
-1. **PolarQuant** — random rotation (data-oblivious) followed by scalar
-   quantization to 4-bit integers.
-2. **QJL 1-bit residual** — captures the sign of the quantization error
-   via a random projection, stored as a packed bit-array.
+Measured, not promised (``tests/test_compression.py`` re-measures both):
 
-The query vector stays at full precision and is compared against the
-compressed vectors via asymmetric dot product, preserving most of the
-original ranking quality (<2 % recall loss on typical workloads).
+- **Size**: 7.7x smaller than float32 at 384 dimensions, 7.8x at 768, 7.9x at
+  1536 (7.1x at 128). Compared with the float16 vectors a store persists when
+  compression is off, that is about 3.8x.
+- **Ranking**: on 3,000 clustered synthetic unit vectors (384/768/1536
+  dimensions) the compressed top 10 shares about 80% of its members with the
+  exact top 10, and the exact top 10 was always inside the compressed top 50.
+  Dense clusters are a hard case; real embeddings with more spread do better,
+  but treat compressed scores as approximate. ``EmbeddingBackend`` scores with
+  the full vectors whenever it still holds them, so compression only changes
+  ranking after a reload, when only the compressed copy exists.
+
+Earlier versions also stored a 1-bit QJL residual (64 sign bits per vector)
+and added a correction term at query time. Measured, that correction lowered
+recall slightly (0.794 against 0.807 on the data above), so it is no longer
+stored or applied; residual bits in old stores are ignored.
 
 Pure NumPy — no GPU, no training, no codebook fitting.
 """
@@ -35,20 +49,71 @@ class CompressedVectors:
     Fields are internal — use ``TurboQuantCompressor`` to create and query.
     """
 
-    # PolarQuant stage
     rotation_seed: int
-    codes: np.ndarray  # (n, dim) uint8 — 4-bit quantized (two values per byte when packed)
+    # (n, ceil(dim/2)) uint8 when ``packed`` (two 4-bit codes per byte, high
+    # nibble first), else (n, dim) uint8 with one code per byte
+    codes: np.ndarray
     mins: np.ndarray  # (n,) float32 — per-vector minimum before quantization
     scales: np.ndarray  # (n,) float32 — per-vector scale
-
-    # QJL 1-bit residual
-    residual_seed: int
-    residual_bits: np.ndarray  # (n, proj_dim // 8) uint8 — packed sign bits
-    proj_dim: int  # number of random projection dimensions
 
     # Metadata
     n_vectors: int
     orig_dim: int
+    n_bits: int = 4
+    packed: bool = False
+
+    # ---- codes --------------------------------------------------------
+
+    def unpacked_codes(self) -> np.ndarray:
+        """The quantization codes as an ``(n, dim)`` uint8 array."""
+        if not self.packed:
+            return self.codes
+        return _unpack_nibbles(self.codes, self.orig_dim)
+
+    def nbytes(self) -> int:
+        """Bytes held by the compressed representation (codes, mins, scales)."""
+        return int(self.codes.nbytes + self.mins.nbytes + self.scales.nbytes)
+
+    def ratio_vs_float32(self) -> float:
+        """How many times smaller than the same vectors as float32."""
+        if self.n_vectors == 0:
+            return 0.0
+        return (self.n_vectors * self.orig_dim * 4) / self.nbytes()
+
+    # ---- rows (incremental index maintenance) -------------------------
+
+    def take(self, rows: np.ndarray) -> "CompressedVectors":
+        """A copy keeping only *rows* (indices or a boolean mask)."""
+        codes = self.codes[rows]
+        return CompressedVectors(
+            rotation_seed=self.rotation_seed,
+            codes=np.ascontiguousarray(codes),
+            mins=np.ascontiguousarray(self.mins[rows]),
+            scales=np.ascontiguousarray(self.scales[rows]),
+            n_vectors=int(codes.shape[0]),
+            orig_dim=self.orig_dim,
+            n_bits=self.n_bits,
+            packed=self.packed,
+        )
+
+    def concat(self, other: "CompressedVectors") -> "CompressedVectors":
+        """These rows followed by *other*'s (same rotation, dimension and layout)."""
+        if (
+            other.rotation_seed != self.rotation_seed
+            or other.orig_dim != self.orig_dim
+            or other.packed != self.packed
+        ):
+            raise ValueError("cannot concatenate vectors compressed differently")
+        return CompressedVectors(
+            rotation_seed=self.rotation_seed,
+            codes=np.vstack([self.codes, other.codes]),
+            mins=np.concatenate([self.mins, other.mins]),
+            scales=np.concatenate([self.scales, other.scales]),
+            n_vectors=self.n_vectors + other.n_vectors,
+            orig_dim=self.orig_dim,
+            n_bits=self.n_bits,
+            packed=self.packed,
+        )
 
     # ---- serialisation ------------------------------------------------
 
@@ -57,34 +122,36 @@ class CompressedVectors:
             "rotation_seed": self.rotation_seed,
             "codes": base64.b64encode(self.codes.tobytes()).decode(),
             "codes_shape": list(self.codes.shape),
+            "packed": self.packed,
+            "n_bits": self.n_bits,
             "mins": base64.b64encode(self.mins.astype(np.float32).tobytes()).decode(),
             "scales": base64.b64encode(self.scales.astype(np.float32).tobytes()).decode(),
-            "residual_seed": self.residual_seed,
-            "residual_bits": base64.b64encode(self.residual_bits.tobytes()).decode(),
-            "residual_bits_shape": list(self.residual_bits.shape),
-            "proj_dim": self.proj_dim,
             "n_vectors": self.n_vectors,
             "orig_dim": self.orig_dim,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CompressedVectors":
-        codes_shape = tuple(data["codes_shape"])
-        rb_shape = tuple(data["residual_bits_shape"])
+        codes = np.frombuffer(base64.b64decode(data["codes"]), dtype=np.uint8).reshape(
+            tuple(data["codes_shape"])
+        )
+        packed = bool(data.get("packed", False))
+        n_bits = int(data.get("n_bits", 4))
+        orig_dim = int(data["orig_dim"])
+        if not packed and n_bits <= 4:
+            # a store written before packing: pack now, so the next save is smaller
+            codes = _pack_nibbles(codes)
+            packed = True
+        # residual_bits / residual_seed / proj_dim of older stores are ignored
         return cls(
             rotation_seed=data["rotation_seed"],
-            codes=np.frombuffer(base64.b64decode(data["codes"]), dtype=np.uint8).reshape(
-                codes_shape
-            ),
+            codes=codes,
             mins=np.frombuffer(base64.b64decode(data["mins"]), dtype=np.float32),
             scales=np.frombuffer(base64.b64decode(data["scales"]), dtype=np.float32),
-            residual_seed=data["residual_seed"],
-            residual_bits=np.frombuffer(
-                base64.b64decode(data["residual_bits"]), dtype=np.uint8
-            ).reshape(rb_shape),
-            proj_dim=data["proj_dim"],
-            n_vectors=data["n_vectors"],
-            orig_dim=data["orig_dim"],
+            n_vectors=int(data["n_vectors"]),
+            orig_dim=orig_dim,
+            n_bits=n_bits,
+            packed=packed,
         )
 
 
@@ -94,7 +161,8 @@ class CompressedVectors:
 
 
 class TurboQuantCompressor:
-    """Data-oblivious vector compressor using PolarQuant + QJL residual.
+    """Data-oblivious vector compressor: random rotation + per-vector scalar
+    quantization.
 
     Usage::
 
@@ -105,12 +173,13 @@ class TurboQuantCompressor:
     Parameters
     ----------
     n_bits : int
-        Quantization bit-width for PolarQuant (default 4 → 16 levels).
+        Quantization bit-width (default 4 → 16 levels, packed two per byte;
+        5 to 8 bits use one byte per code).
     proj_dim : int
-        Number of random projection dimensions for QJL residual.
-        Higher = better residual correction, slightly more storage.
+        Kept so configurations saved by earlier versions still load; the QJL
+        residual it sized is no longer computed (see the module docstring).
     seed : int
-        Base seed for reproducible random rotations/projections.
+        Seed for the reproducible random rotation.
     """
 
     def __init__(
@@ -119,24 +188,26 @@ class TurboQuantCompressor:
         proj_dim: int = 64,
         seed: int = 42,
     ) -> None:
-        self.n_bits = n_bits
+        if not 1 <= int(n_bits) <= 8:
+            raise ValueError("n_bits must be between 1 and 8")
+        self.n_bits = int(n_bits)
         self.proj_dim = proj_dim
         self.seed = seed
-        self._n_levels = (1 << n_bits) - 1  # 15 for 4-bit
+        self._n_levels = (1 << self.n_bits) - 1  # 15 for 4-bit
 
     # ---- compress ---------------------------------------------------
 
     def compress(self, vectors: np.ndarray) -> CompressedVectors:
         """Compress *vectors* (n, dim) float32 → CompressedVectors."""
         vectors = np.asarray(vectors, dtype=np.float32)
+        if vectors.ndim == 1:
+            vectors = vectors.reshape(1, -1)
         n, dim = vectors.shape
 
-        # Stage 1: random rotation (PolarQuant — data-oblivious)
+        # random rotation (data-oblivious) spreads each vector's energy evenly
+        # over the coordinates, so one scale per vector quantizes them all well
         rotation_seed = self.seed
-        rng = np.random.RandomState(rotation_seed)
-        # Use a random orthogonal matrix (Haar-distributed)
-        R = _random_orthogonal(rng, dim)
-        rotated = vectors @ R  # (n, dim)
+        rotated = vectors @ _rotation(rotation_seed, dim)  # (n, dim)
 
         # Scalar quantization per vector
         mins = rotated.min(axis=1)  # (n,)
@@ -153,31 +224,16 @@ class TurboQuantCompressor:
             np.uint8
         )  # (n, dim)
 
-        # Dequantize to get approximate vectors
-        approx = codes.astype(np.float32) * scales[:, None] + mins[:, None]
-
-        # Stage 2: QJL 1-bit residual
-        residual = rotated - approx  # (n, dim)
-        residual_seed = self.seed + 1
-        rng2 = np.random.RandomState(residual_seed)
-        P = rng2.randn(dim, self.proj_dim).astype(np.float32)
-        P /= np.linalg.norm(P, axis=0, keepdims=True)
-
-        projected = residual @ P  # (n, proj_dim)
-        # Store just the sign as packed bits
-        sign_bits = (projected >= 0).astype(np.uint8)  # (n, proj_dim)
-        residual_bits = np.packbits(sign_bits, axis=1)  # (n, ceil(proj_dim/8))
-
+        packed = self.n_bits <= 4
         return CompressedVectors(
             rotation_seed=rotation_seed,
-            codes=codes,
-            mins=mins,
-            scales=scales,
-            residual_seed=residual_seed,
-            residual_bits=residual_bits,
-            proj_dim=self.proj_dim,
+            codes=_pack_nibbles(codes) if packed else codes,
+            mins=mins.astype(np.float32),
+            scales=scales.astype(np.float32),
             n_vectors=n,
             orig_dim=dim,
+            n_bits=self.n_bits,
+            packed=packed,
         )
 
     # ---- asymmetric search ------------------------------------------
@@ -203,45 +259,16 @@ class TurboQuantCompressor:
             Shape ``(n,)`` — approximate dot product scores.
         """
         query = np.asarray(query, dtype=np.float32).reshape(1, -1)
-        n = compressed.n_vectors
-        dim = compressed.orig_dim
+        if compressed.n_vectors == 0:
+            return np.zeros(0, dtype=np.float32)
 
-        # Rotate query with the same orthogonal matrix
-        rng = np.random.RandomState(compressed.rotation_seed)
-        R = _random_orthogonal(rng, dim)
-        q_rot = query @ R  # (1, dim)
+        # Rotate the query with the same orthogonal matrix
+        q_rot = (query @ _rotation(compressed.rotation_seed, compressed.orig_dim)).flatten()
 
-        # Dequantize stored codes
-        approx = (
-            compressed.codes.astype(np.float32) * compressed.scales[:, None]
-            + compressed.mins[:, None]
-        )  # (n, dim)
-
-        # Primary score: dot product of rotated query against dequantized vectors
-        scores = (approx @ q_rot.T).flatten()  # (n,)
-
-        # Residual correction via QJL
-        rng2 = np.random.RandomState(compressed.residual_seed)
-        P = rng2.randn(dim, compressed.proj_dim).astype(np.float32)
-        P /= np.linalg.norm(P, axis=0, keepdims=True)
-
-        q_proj = (q_rot @ P).flatten()  # (proj_dim,)
-
-        # Unpack residual sign bits
-        sign_bits = np.unpackbits(compressed.residual_bits, axis=1)[
-            :, : compressed.proj_dim
-        ]  # (n, proj_dim)
-        # Convert {0,1} → {-1, +1}
-        signs = sign_bits.astype(np.float32) * 2 - 1  # (n, proj_dim)
-
-        # Residual correction: sign(residual_projected) · |q_projected|
-        # This is an unbiased estimator of residual·query (up to scale)
-        correction_scale = np.sqrt(dim / compressed.proj_dim)
-        corrections = (signs @ np.abs(q_proj)) * correction_scale / dim
-
-        scores += corrections
-
-        return scores
+        # <code * scale + min, q> = scale * <code, q> + min * sum(q): no need to
+        # materialise the dequantized (n, dim) float matrix
+        codes = compressed.unpacked_codes()
+        return compressed.scales * (codes @ q_rot) + compressed.mins * float(q_rot.sum())
 
     # ---- config (for embedding in backend to_dict) ------------------
 
@@ -264,6 +291,38 @@ class TurboQuantCompressor:
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
+
+def _pack_nibbles(codes: np.ndarray) -> np.ndarray:
+    """(n, dim) codes < 16 → (n, ceil(dim/2)) bytes, high nibble first."""
+    codes = np.asarray(codes, dtype=np.uint8)
+    if codes.shape[1] % 2:
+        codes = np.hstack([codes, np.zeros((codes.shape[0], 1), dtype=np.uint8)])
+    return np.ascontiguousarray((codes[:, 0::2] << 4) | (codes[:, 1::2] & 0x0F))
+
+
+def _unpack_nibbles(packed: np.ndarray, dim: int) -> np.ndarray:
+    out = np.empty((packed.shape[0], packed.shape[1] * 2), dtype=np.uint8)
+    out[:, 0::2] = packed >> 4
+    out[:, 1::2] = packed & 0x0F
+    return out[:, :dim]
+
+
+_ROTATIONS: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _rotation(seed: int, dim: int) -> np.ndarray:
+    """The seeded random rotation, built once per (seed, dim) and reused: a
+    QR decomposition of a dim x dim matrix per query was most of the cost of
+    a compressed search."""
+    key = (int(seed), int(dim))
+    R = _ROTATIONS.get(key)
+    if R is None:
+        R = _random_orthogonal(np.random.RandomState(seed), dim)
+        if len(_ROTATIONS) > 8:
+            _ROTATIONS.clear()
+        _ROTATIONS[key] = R
+    return R
 
 
 def _random_orthogonal(rng: np.random.RandomState, dim: int) -> np.ndarray:

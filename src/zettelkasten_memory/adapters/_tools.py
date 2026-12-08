@@ -1,6 +1,6 @@
 """Shared memory-tool implementations for the MCP and SMCP server adapters.
 
-Both servers expose the same eight tools; the bodies live here so the two
+Both servers expose the same tools (``TOOL_SPECS``); the bodies live here so the two
 protocol layers stay thin and identical in behavior.  Every function takes an
 explicit keyword-only *namespace* — the server derives it from its own binding
 (process-level for stdio MCP, authenticated identity for SMCP), never from a
@@ -14,7 +14,10 @@ import logging
 import os
 from typing import Any
 
-from zettelkasten_memory.backends import EmbeddingBackend, TfidfBackend
+import contextlib
+from typing import Iterator
+
+from zettelkasten_memory.backends import EmbeddingBackend, TfidfBackend, embed_fn_of
 from zettelkasten_memory.core import ZettelMemory
 
 logger = logging.getLogger(__name__)
@@ -83,13 +86,7 @@ def build_backend(
     return EmbeddingBackend(embed_fn=embed_fn, compressor=compressor)
 
 
-def _embed_fn_of(backend):
-    """The embedding function a configured backend was built with, if any."""
-    for obj in (backend, getattr(backend, "_embedding", None)):
-        fn = getattr(obj, "_embed_fn", None)
-        if fn is not None:
-            return fn
-    return None
+_embed_fn_of = embed_fn_of  # kept for callers of the old private name
 
 
 def build_memory(
@@ -141,6 +138,26 @@ def persist_memory(
 ) -> None:
     if persist_path:
         mem.save(persist_path, encrypt=encrypt)
+
+
+@contextlib.contextmanager
+def session(
+    mem: ZettelMemory, persist_path: str | None, encrypt: bool | str = "auto"
+) -> Iterator[ZettelMemory]:
+    """Run one tool call against the shared store.
+
+    With a store file this is ``mem.transaction``: the call holds the file's
+    lock, first re-reads the store if another process (a second editor
+    session's MCP server, a LangGraph worker, ...) wrote it, and saves on the
+    way out if it added or deleted anything. Without one it only serialises
+    threads. Either way two agents writing at once cannot lose each other's
+    memories."""
+    if not persist_path:
+        with mem._lock:
+            yield mem
+        return
+    with mem.transaction(persist_path, encrypt=encrypt):
+        yield mem
 
 
 # ------------------------------------------------------------------
@@ -225,11 +242,39 @@ def stats(mem: ZettelMemory, *, namespace: str) -> dict[str, Any]:
 
 def clear(mem: ZettelMemory, confirm: bool = False, *, namespace: str) -> dict[str, Any]:
     """Delete every memory of the namespace. Nothing happens unless *confirm* is true."""
-    ids = [z.id for z in list(mem._zettels.values()) if z.namespace == namespace]
-    if not confirm:
-        return {"deleted": 0, "would_delete": len(ids), "confirm": False}
-    deleted = sum(1 for zid in ids if mem.delete(zid, namespace=namespace))
+    with mem._lock:
+        ids = [z.id for z in list(mem._zettels.values()) if z.namespace == namespace]
+        if not confirm:
+            return {"deleted": 0, "would_delete": len(ids), "confirm": False}
+        deleted = mem._delete_many(ids, namespace=namespace)
     return {"deleted": deleted, "confirm": True}
+
+
+def erase(
+    mem: ZettelMemory,
+    written_by: str | None = None,
+    contains: str | None = None,
+    tags: list[str] | None = None,
+    dry_run: bool = True,
+    *,
+    namespace: str,
+) -> dict[str, Any]:
+    """Erase the namespace's memories written by *written_by* (their
+    ``author`` metadata) and/or mentioning *contains* (and carrying all
+    *tags*): the right-to-be-forgotten request. Their links and index vectors
+    go with them. Dry run by default. (Not called ``author``: on the SMCP
+    server that parameter is how a trusted front end names its caller.)"""
+    if not (written_by or contains or tags):
+        raise ValueError("give written_by, contains or tags")
+    result = mem.delete_where(
+        namespace=namespace,
+        author=written_by or None,
+        contains=contains or None,
+        tags=set(tags) if tags else None,
+        dry_run=bool(dry_run),
+    )
+    result.pop("namespace", None)
+    return result
 
 
 MAX_GRAPH_NODES = 500
@@ -401,6 +446,19 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "max_age_days": {"type": "number"},
             "min_importance": {"type": "number"},
             "limit": {"type": "integer", "default": 20},
+            "dry_run": {"type": "boolean", "default": True},
+        },
+    },
+    "memory_erase": {
+        "description": (
+            "Erase every memory of this namespace written by someone (written_by) "
+            "and/or mentioning a text (contains: a person's name or email), with "
+            "their links. Dry run by default; set dry_run=false to delete."
+        ),
+        "parameters": {
+            "written_by": {"type": "string"},
+            "contains": {"type": "string"},
+            "tags": {"type": "array", "items": "string"},
             "dry_run": {"type": "boolean", "default": True},
         },
     },

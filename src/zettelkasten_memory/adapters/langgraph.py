@@ -100,21 +100,31 @@ if _HAS_LANGGRAPH:
             if self._persist_path:
                 self._mem.save(self._persist_path)
 
+        def _session(self):
+            """One batch against the store: with a store file, hold its lock,
+            re-read it if another process wrote it, and save once at the end
+            if the batch changed anything; without one, serialise threads."""
+            if self._persist_path:
+                return self._mem.transaction(self._persist_path)
+            return self._mem._lock
+
         def batch(self, ops: Iterable) -> list:
-            """Execute a batch of store operations synchronously."""
+            """Execute a batch of store operations synchronously (and
+            atomically with respect to other threads and processes)."""
             results: list = []
-            for op in ops:
-                if isinstance(op, GetOp):
-                    results.append(self._handle_get(op))
-                elif isinstance(op, PutOp):
-                    self._handle_put(op)
-                    results.append(None)
-                elif isinstance(op, SearchOp):
-                    results.append(self._handle_search(op))
-                elif isinstance(op, ListNamespacesOp):
-                    results.append(self._handle_list_namespaces(op))
-                else:
-                    results.append(None)
+            with self._session():
+                for op in ops:
+                    if isinstance(op, GetOp):
+                        results.append(self._handle_get(op))
+                    elif isinstance(op, PutOp):
+                        self._handle_put(op)
+                        results.append(None)
+                    elif isinstance(op, SearchOp):
+                        results.append(self._handle_search(op))
+                    elif isinstance(op, ListNamespacesOp):
+                        results.append(self._handle_list_namespaces(op))
+                    else:
+                        results.append(None)
             return results
 
         async def abatch(self, ops: Iterable) -> list:
@@ -149,8 +159,7 @@ if _HAS_LANGGRAPH:
                 for zid, z in self._mem._zettels.items()
                 if z.namespace == ns and z.metadata.get("_store_key") == key
             ]
-            for zid in to_delete:
-                self._mem.delete(zid, namespace=ns)
+            self._mem._delete_many(to_delete, namespace=ns)
 
             if op.value is not None:
                 content = (
@@ -166,7 +175,7 @@ if _HAS_LANGGRAPH:
                     },
                     namespace=ns,
                 )
-            self._persist()
+            # saved once at the end of the batch (see _session)
 
         def _handle_search(self, op: SearchOp) -> list[SearchItem]:
             ns = _ns_key(op.namespace_prefix)

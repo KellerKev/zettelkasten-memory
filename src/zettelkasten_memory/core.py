@@ -16,14 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import functools
 import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 if TYPE_CHECKING:
     from .camouflage import CamouflageCodec
@@ -36,7 +39,28 @@ from .backends import (
     SearchBackend,
     TfidfBackend,
     backend_from_dict,
+    embed_fn_of,
 )
+from .storelock import (
+    DEFAULT_TIMEOUT,
+    StoreConflictError,
+    atomic_write,
+    file_stamp,
+    store_lock,
+)
+
+
+def _synchronized(method):
+    """Run *method* holding the instance's re-entrant lock, so threads sharing
+    one ZettelMemory (a server's worker threads, the async wrappers, a
+    LangGraph store used from several tasks) never interleave a change."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 @dataclass
@@ -162,6 +186,16 @@ class ZettelMemory:
         self._journal_path: Path | None = None
         self._journal_key: bytes | str | None = None
         self._journal_encrypt = False
+        # Concurrency. _lock serialises threads on this instance. Across
+        # processes, save()/load()/transaction() take the store file's lock;
+        # _disk_stamps remembers which version of each store file this
+        # instance last read or wrote, so save() can refuse to overwrite a
+        # change made by another writer, and _version/_saved_version count
+        # structural changes (add/delete) so a transaction knows whether to save.
+        self._lock = threading.RLock()
+        self._disk_stamps: dict[str, tuple[int, int, int] | None] = {}
+        self._version = 0
+        self._saved_version = 0
 
     # ------------------------------------------------------------------
     # Camouflage helpers
@@ -221,6 +255,7 @@ class ZettelMemory:
     # Public API
     # ------------------------------------------------------------------
 
+    @_synchronized
     def add(
         self,
         content: str,
@@ -289,7 +324,10 @@ class ZettelMemory:
         self._link_zettel(zettel)
 
         self._zettels[zid] = zettel
-        self._backend.needs_rebuild = True
+        self._version += 1
+        # embeds just this one text (the backend skips it if a full rebuild
+        # is pending anyway)
+        self._index_add([zettel])
 
         # Journal the new zettel plus any neighbors whose connections it changed
         # (their back-references were added just now by _link_zettel).
@@ -307,6 +345,7 @@ class ZettelMemory:
 
         return zettel
 
+    @_synchronized
     def search(
         self,
         query: str,
@@ -419,6 +458,8 @@ class ZettelMemory:
         tags: set[str] | None = None,
         importance: float = 0.5,
         namespace: str = "default",
+        content_type: str = "text",
+        search_text: str | None = None,
     ) -> Zettel:
         """Async ``add`` — offloads to a thread; see :meth:`add`."""
         async with self._alock():
@@ -429,6 +470,8 @@ class ZettelMemory:
                 tags=tags,
                 importance=importance,
                 namespace=namespace,
+                content_type=content_type,
+                search_text=search_text,
             )
 
     async def asearch(
@@ -463,6 +506,7 @@ class ZettelMemory:
                 namespace=namespace,
             )
 
+    @_synchronized
     def get(self, zettel_id: str, *, namespace: str | None = "default") -> Zettel | None:
         """Get a zettel by ID.
 
@@ -478,6 +522,7 @@ class ZettelMemory:
             return None
         return self._reveal(zettel)
 
+    @_synchronized
     def delete(self, zettel_id: str, *, namespace: str | None = "default") -> bool:
         """Delete a zettel and clean up its connections.
 
@@ -485,23 +530,114 @@ class ZettelMemory:
         another namespace is left untouched (returns False). This fails closed —
         pass ``namespace=None`` to delete regardless of namespace (adapter
         internals only).
+
+        What is removed, and when: the zettel, every link to it and its row in
+        the search index (its embedding vector) go at once, so it can no longer
+        be found, linked to or written out. On disk it is gone with the next
+        ``save()`` (the servers save after every change). With a journal
+        enabled, the journal records that carried it are rewritten without it
+        right away, so its text does not linger there until the next save.
         """
-        if zettel_id not in self._zettels:
-            return False
-        if namespace is not None and self._zettels[zettel_id].namespace != namespace:
-            return False
+        return self._delete_many([zettel_id], namespace=namespace) == 1
 
-        # Remove from other zettels' connections
-        zettel = self._zettels[zettel_id]
-        for cid in zettel.connections:
-            if cid in self._zettels:
-                self._zettels[cid].connections.discard(zettel_id)
+    def _delete_many(self, zettel_ids: list[str], *, namespace: str | None) -> int:
+        """Delete *zettel_ids* (in *namespace* unless None) with one index
+        update and one journal rewrite. Returns how many were deleted."""
+        gone: list[str] = []
+        for zid in zettel_ids:
+            zettel = self._zettels.get(zid)
+            if zettel is None or (namespace is not None and zettel.namespace != namespace):
+                continue
+            for cid in zettel.connections:
+                nb = self._zettels.get(cid)
+                if nb is not None:
+                    nb.connections.discard(zid)
+            del self._zettels[zid]
+            gone.append(zid)
+        if not gone:
+            return 0
+        self._version += 1
+        self._index_remove(gone)
+        if self._journal_path is not None:
+            self._journal_scrub(set(gone))
+            for zid in gone:
+                self._journal_write({"op": "delete", "id": zid})
+        return len(gone)
 
-        del self._zettels[zettel_id]
-        self._backend.needs_rebuild = True
-        self._journal_write({"op": "delete", "id": zettel_id})
-        return True
+    @_synchronized
+    def delete_where(
+        self,
+        *,
+        namespace: str | None = "default",
+        author: str | None = None,
+        contains: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        tags: set[str] | list[str] | None = None,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Erase every memory that matches all of the given filters — e.g. all
+        that a person wrote (*author*) or that mention them (*contains*).
 
+        - *author*: ``metadata["author"]`` equals this (what the SMCP server
+          records for a trusted front end's caller).
+        - *contains*: this text appears, ignoring case, in the content, the
+          search text or the metadata. With a camouflage codec the needle is
+          tokenized the same way stored content was, so an email address or
+          phone number matches the token that replaced it.
+        - *metadata*: every given key has exactly this value.
+        - *tags*: the memory carries every one of these tags.
+
+        At least one filter is required. Scoped to *namespace* (``None`` spans
+        all namespaces). Links to the erased memories are removed from the
+        memories that remain. A **dry run** by default: pass ``dry_run=False``
+        to delete; see :meth:`delete` for when it leaves the disk.
+        """
+        author = author or None  # an empty filter must never mean "everything"
+        contains = contains or None
+        if author is None and contains is None and not metadata and not tags:
+            raise ValueError("delete_where needs at least one filter")
+
+        def mask(text: str) -> str:
+            return self._camouflage.tokenize(text) if self._camouflage else text
+
+        needle = mask(contains).casefold() if contains else None
+        want_meta = {k: mask(str(v)) for k, v in (metadata or {}).items()}
+        if author is not None:
+            want_meta["author"] = mask(str(author))
+        want_tags = {mask(str(t)) for t in (tags or [])}
+
+        def matches(z: Zettel) -> bool:
+            if namespace is not None and z.namespace != namespace:
+                return False
+            meta = z.metadata or {}
+            if any(str(meta.get(k)) != v for k, v in want_meta.items()):
+                return False
+            if want_tags and not want_tags <= z.tags:
+                return False
+            if needle is not None:
+                hay = "\n".join(
+                    [
+                        z.content,
+                        z.search_text or "",
+                        # values only: a key name ("author") is not a mention
+                        json.dumps(list(meta.values()), default=str, ensure_ascii=False),
+                    ]
+                ).casefold()
+                if needle not in hay:
+                    return False
+            return True
+
+        ids = [z.id for z in self._zettels.values() if matches(z)]
+        deleted = 0 if dry_run else self._delete_many(ids, namespace=None)
+        return {
+            "dry_run": dry_run,
+            "namespace": namespace,
+            "matched": len(ids),
+            "deleted": deleted,
+            "ids": ids,
+        }
+
+    @_synchronized
     def get_connected(
         self, zettel_id: str, *, depth: int = 1, namespace: str | None = "default"
     ) -> list[Zettel]:
@@ -542,6 +678,7 @@ class ZettelMemory:
         visited.discard(zettel_id)
         return [self._reveal(self._zettels[zid]) for zid in visited]
 
+    @_synchronized
     def get_context(
         self,
         query: str,
@@ -611,6 +748,7 @@ class ZettelMemory:
                         edges.append(pair)  # type: ignore[arg-type]
         return nodes, edges
 
+    @_synchronized
     def export_graph(
         self,
         *,
@@ -636,6 +774,7 @@ class ZettelMemory:
         return out
 
     @property
+    @_synchronized
     def stats(self) -> dict[str, Any]:
         """Global memory statistics across every namespace.
 
@@ -655,6 +794,7 @@ class ZettelMemory:
             "namespaces": namespaces,
         }
 
+    @_synchronized
     def namespace_stats(self, namespace: str) -> dict[str, Any]:
         """Statistics scoped to a single *namespace*.
 
@@ -674,6 +814,7 @@ class ZettelMemory:
             "namespace": namespace,
         }
 
+    @_synchronized
     def prune(
         self,
         *,
@@ -735,9 +876,7 @@ class ZettelMemory:
 
         removed = 0
         if not dry_run:
-            for z in selected:
-                if self.delete(z.id, namespace=None):
-                    removed += 1
+            removed = self._delete_many([z.id for z in selected], namespace=None)
 
         return {
             "dry_run": dry_run,
@@ -747,6 +886,7 @@ class ZettelMemory:
             "candidates": candidates,
         }
 
+    @_synchronized
     def _consolidation_groups(
         self, namespace: str | None, min_similarity: float, min_cluster: int
     ) -> list[list[str]]:
@@ -779,16 +919,14 @@ class ZettelMemory:
             components.setdefault(find(i), []).append(i)
         return [g for g in components.values() if len(g) >= min_cluster]
 
+    @_synchronized
     def _merge_group(self, group_ids: list[str], summary: str, namespace: str | None):
         """Replace a cluster with one summarised memory (tags unioned, max
         importance kept). Returns (new_zettel, removed_count)."""
         zettels = [self._zettels[i] for i in group_ids if i in self._zettels]
         tags: set[str] = set().union(*[z.tags for z in zettels]) if zettels else set()
         importance = max((z.importance for z in zettels), default=0.5)
-        removed = 0
-        for z in zettels:
-            if self.delete(z.id, namespace=None):
-                removed += 1
+        removed = self._delete_many([z.id for z in zettels], namespace=None)
         new = self.add(
             summary,
             tags=tags,
@@ -798,6 +936,7 @@ class ZettelMemory:
         )
         return new, removed
 
+    @_synchronized
     def consolidate(
         self,
         summarize_fn,
@@ -868,7 +1007,10 @@ class ZettelMemory:
         for g in groups:
             entry: dict[str, Any] = {"ids": list(g), "size": len(g)}
             if not dry_run:
-                summary = await summarize_fn([self._zettels[i].content for i in g])
+                # another thread may have deleted some members meanwhile
+                summary = await summarize_fn(
+                    [self._zettels[i].content for i in g if i in self._zettels]
+                )
                 new, r = self._merge_group(g, summary, namespace)
                 removed += r
                 entry["new_id"] = new.id
@@ -888,6 +1030,7 @@ class ZettelMemory:
     # Streaming persistence (append-only journal)
     # ------------------------------------------------------------------
 
+    @_synchronized
     def enable_journal(self, path: str | Path, *, key: bytes | str | None = None) -> None:
         """Append structural changes (add/delete) to a journal for durability
         between full saves — so a large store doesn't rewrite everything on
@@ -911,21 +1054,19 @@ class ZettelMemory:
         self._journal_encrypt = crypto.encryption_available(key)
         self._journal_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _journal_write(self, record: dict[str, Any]) -> None:
-        if self._journal_path is None:
-            return
+    def _journal_encode(self, record: dict[str, Any]) -> str:
         line = json.dumps(record, default=str)
         if self._journal_encrypt:
             from . import crypto
 
             blob = crypto.encrypt_bytes(line.encode("utf-8"), key=self._journal_key)
             line = base64.b64encode(blob).decode("ascii")
-        with open(self._journal_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        return line
 
-    def _replay_journal(self, journal_path: Path, *, key: bytes | str | None = None) -> None:
+    @staticmethod
+    def _journal_records(journal_path: Path, key: bytes | str | None) -> Iterator[dict[str, Any]]:
+        """The journal's records in order, stopping at the first unreadable one
+        (a torn trailing record after a crash mid-write)."""
         from . import crypto
 
         for raw in journal_path.read_text(encoding="utf-8").splitlines():
@@ -935,11 +1076,42 @@ class ZettelMemory:
             try:
                 if raw[0] != "{":  # not plaintext JSON -> encrypted base64 line
                     raw = crypto.decrypt_bytes(base64.b64decode(raw), key=key).decode("utf-8")
-                record = json.loads(raw)
+                yield json.loads(raw)
             except Exception:
-                # a torn/unreadable trailing record (e.g. crash mid-write) —
-                # stop replaying rather than corrupt the reconstructed state
-                break
+                return
+
+    def _journal_write(self, record: dict[str, Any]) -> None:
+        if self._journal_path is None:
+            return
+        line = self._journal_encode(record)
+        with open(self._journal_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _journal_scrub(self, ids: set[str]) -> None:
+        """Rewrite the journal without the stored copies of *ids*: their upsert
+        entries are dropped (a neighbour's entry, which only lists their id
+        among its links, stays). Atomic, like a save."""
+        path = self._journal_path
+        if path is None or not path.exists() or path.stat().st_size == 0:
+            return
+        kept: list[str] = []
+        changed = False
+        for record in self._journal_records(path, self._journal_key):
+            if record.get("op") == "upsert":
+                zettels = [zd for zd in record.get("zettels", []) if zd.get("id") not in ids]
+                if len(zettels) != len(record.get("zettels", [])):
+                    changed = True
+                    if not zettels:
+                        continue
+                    record = {**record, "zettels": zettels}
+            kept.append(self._journal_encode(record))
+        if changed:
+            atomic_write(path, ("\n".join(kept) + "\n" if kept else "").encode("utf-8"))
+
+    def _replay_journal(self, journal_path: Path, *, key: bytes | str | None = None) -> None:
+        for record in self._journal_records(journal_path, key):
             op = record.get("op")
             if op == "upsert":
                 for zd in record.get("zettels", []):
@@ -952,7 +1124,8 @@ class ZettelMemory:
                         nb = self._zettels.get(cid)
                         if nb is not None:
                             nb.connections.discard(zid)
-        self._backend.needs_rebuild = True
+        # the search index is brought in line by load() (_reconcile_index):
+        # only the replayed memories are embedded, not the whole store
 
     # ------------------------------------------------------------------
     # Persistence
@@ -964,6 +1137,8 @@ class ZettelMemory:
         *,
         encrypt: bool | str = "auto",
         key: bytes | str | None = None,
+        force: bool = False,
+        timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         """Save all zettels to disk, optionally encrypted at rest.
 
@@ -978,11 +1153,43 @@ class ZettelMemory:
           path; without it, a store that was loaded encrypted refuses to be
           silently downgraded to plaintext.
 
-        Writes are atomic (temp file + rename), so a crash mid-write cannot
-        corrupt an existing store.
+        Writes are atomic (a uniquely named temp file, fsynced, then renamed),
+        so a crash mid-write cannot corrupt an existing store, and two writers
+        never share a temp file.
+
+        Concurrent writers: the save holds the store's cross-process lock, and
+        if this instance has read or written *path* before and the file has
+        since been changed by someone else, it raises ``StoreConflictError``
+        instead of silently discarding that change (pass ``force=True`` to
+        overwrite anyway). To share a store between processes, wrap each
+        change in :meth:`transaction`, which re-reads a changed file first.
+        ``StoreLockedError`` means another process held the lock for
+        *timeout* seconds.
+
+        Only live memories reach disk: index rows of deleted memories are
+        dropped before the backend is serialised.
         """
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        with store_lock(path, timeout), self._lock:
+            skey = self._stamp_key(path)
+            current = file_stamp(path)
+            if (
+                not force
+                and skey in self._disk_stamps
+                and current is not None
+                and current != self._disk_stamps[skey]
+            ):
+                raise StoreConflictError(
+                    f"{path} was changed by another writer since this instance last read "
+                    "or wrote it; saving would discard that change. Use transaction() to "
+                    "share a store between processes, or save(force=True) to overwrite"
+                )
+            self._save_locked(path, encrypt=encrypt, key=key)
+            self._disk_stamps[skey] = file_stamp(path)
+            self._saved_version = self._version
+
+    def _save_locked(self, path: Path, *, encrypt: bool | str, key: bytes | str | None) -> None:
+        self._reconcile_index(add_missing=False)  # never persist a deleted memory's vector
         data = {
             "version": 2,
             "zettels": [z.to_dict() for z in self._zettels.values()],
@@ -1019,9 +1226,7 @@ class ZettelMemory:
                     "pass encrypt=False to intentionally write plaintext"
                 )
 
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_bytes(payload)
-        os.replace(tmp, path)
+        atomic_write(path, payload)
 
         # This snapshot IS the compaction point: clear the journal for this
         # store so replay on next load doesn't double-apply already-saved ops.
@@ -1052,8 +1257,30 @@ class ZettelMemory:
         persisted, you must pass the same *embed_fn* here (it cannot be
         serialised).  When vectors *are* persisted, ``embed_fn`` is only
         needed for adding new memories — loading and searching works without it.
+
+        The search index is reconciled with the loaded memories: rows for
+        memories that no longer exist are dropped and memories missing from a
+        restored index (e.g. replayed from the journal) are embedded — only
+        those, not the whole store.
         """
-        raw = Path(path).read_bytes()
+        if not Path(path).exists():  # before locking: never create dirs for a missing store
+            raise FileNotFoundError(str(path))
+        with store_lock(path):
+            mem = cls._load_locked(Path(path), embed_fn=embed_fn, key=key, camouflage=camouflage)
+            mem._disk_stamps[mem._stamp_key(Path(path))] = file_stamp(path)
+        mem._reconcile_index()
+        return mem
+
+    @classmethod
+    def _load_locked(
+        cls,
+        path: Path,
+        *,
+        embed_fn: EmbedFn | None,
+        key: bytes | str | None,
+        camouflage: "CamouflageCodec | None",
+    ) -> ZettelMemory:
+        raw = path.read_bytes()
         loaded_encrypted = False
         from . import crypto
 
@@ -1104,6 +1331,127 @@ class ZettelMemory:
             mem._backend.needs_rebuild = True
 
         return mem
+
+    # ------------------------------------------------------------------
+    # Sharing one store between processes
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _stamp_key(path: Path) -> str:
+        return str(Path(path).resolve())
+
+    def refresh(self, path: str | Path, *, key: bytes | str | None = None) -> bool:
+        """Re-read the store at *path* if another writer changed it since this
+        instance last read or wrote it. Returns True if it re-read.
+
+        Memories, links and the search index are replaced by what is on disk;
+        this instance's settings (size limits, decay, the configured backend
+        and its embedding function) are kept. Raises ``StoreConflictError`` if
+        this instance has unsaved changes, rather than discarding them.
+        Unsaved access statistics (access counts, recency) are dropped.
+        """
+        path = Path(path)
+        with store_lock(path), self._lock:
+            skey = self._stamp_key(path)
+            current = file_stamp(path)
+            if current is None or (
+                skey in self._disk_stamps and current == self._disk_stamps[skey]
+            ):
+                return False
+            if self._version != self._saved_version:
+                raise StoreConflictError(
+                    f"{path} was changed by another writer and this instance has unsaved "
+                    "changes; save or discard them first"
+                )
+            fresh = type(self)._load_locked(
+                path, embed_fn=embed_fn_of(self._backend), key=key, camouflage=self._camouflage
+            )
+            if type(fresh._backend) is not type(self._backend):
+                # saved with another kind of index: keep the configured one
+                fresh._backend = self._backend
+                fresh._backend.needs_rebuild = True
+            self._zettels = fresh._zettels
+            self._backend = fresh._backend
+            self._loaded_encrypted = getattr(fresh, "_loaded_encrypted", False)
+            self._disk_stamps[skey] = current
+            self._saved_version = self._version
+            self._reconcile_index()
+            return True
+
+    @contextlib.contextmanager
+    def transaction(
+        self,
+        path: str | Path,
+        *,
+        key: bytes | str | None = None,
+        encrypt: bool | str = "auto",
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> Iterator["ZettelMemory"]:
+        """Hold the store's lock across read, change and write.
+
+        On entry the store is re-read if another process changed it
+        (:meth:`refresh`); on exit it is saved if anything was added or
+        deleted inside. Every process that wraps its changes this way sees the
+        others' writes and none overwrites another's, so several agents can
+        share one store file::
+
+            with mem.transaction("memory.json"):
+                mem.add("decided to use Postgres")
+
+        The lock is per store file and re-entrant within a process. Hold it
+        briefly: other writers wait (up to *timeout* seconds, then
+        ``StoreLockedError``).
+        """
+        path = Path(path)
+        with store_lock(path, timeout), self._lock:
+            self.refresh(path, key=key)
+            try:
+                yield self
+            finally:
+                if self._version != self._saved_version:
+                    self.save(path, encrypt=encrypt, key=key, timeout=timeout)
+
+    # ------------------------------------------------------------------
+    # Search index maintenance
+    # ------------------------------------------------------------------
+
+    def _index_add(self, zettels: list[Zettel]) -> None:
+        add = getattr(self._backend, "add", None)
+        if add is None:
+            self._backend.needs_rebuild = True
+            return
+        try:
+            add([z.id for z in zettels], [z.index_text for z in zettels])
+        except Exception as exc:  # noqa: BLE001 - an embedding call failed: rebuild later
+            logger.warning("incremental index update failed (%s); the index will be rebuilt", exc)
+            self._backend.needs_rebuild = True
+
+    def _index_remove(self, ids: list[str]) -> None:
+        remove = getattr(self._backend, "remove", None)
+        if remove is None:
+            self._backend.needs_rebuild = True
+            return
+        remove(list(ids))
+
+    def _reconcile_index(self, *, add_missing: bool = True) -> None:
+        """Bring an incrementally maintained index in line with the memories:
+        drop rows of memories that are gone, and (with *add_missing*) embed
+        memories the index lacks. A failed embedding call is logged and left
+        for later; those memories are still found by the keyword fallback."""
+        indexed_ids = getattr(self._backend, "indexed_ids", None)
+        if indexed_ids is None:
+            return
+        indexed = set(indexed_ids())
+        stale = [zid for zid in indexed if zid not in self._zettels]
+        if stale:
+            self._backend.remove(stale)
+        if add_missing:
+            missing = [z for zid, z in self._zettels.items() if zid not in indexed]
+            if missing:
+                try:
+                    self._backend.add([z.id for z in missing], [z.index_text for z in missing])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("could not index %d memories (%s)", len(missing), exc)
 
     # ------------------------------------------------------------------
     # Internal
@@ -1179,6 +1527,7 @@ class ZettelMemory:
             entries.sort(reverse=True)  # cheapest-to-evict at the end
 
         to_remove = len(self._zettels) - self.max_zettels + 10
+        victims: list[str] = []
         for _ in range(to_remove):
             largest = max(by_namespace, key=lambda ns: len(by_namespace[ns]), default=None)
             if largest is None or not by_namespace[largest]:
@@ -1186,9 +1535,10 @@ class ZettelMemory:
             _, zid = by_namespace[largest].pop()
             if not by_namespace[largest]:
                 del by_namespace[largest]
-            self.delete(zid, namespace=None)  # evict regardless of namespace
-        self._backend.needs_rebuild = True
+            victims.append(zid)
+        self._delete_many(victims, namespace=None)  # evict regardless of namespace
 
+    @_synchronized
     def evict_namespace(self, namespace: str, keep: int) -> int:
         """Keep at most *keep* zettels in *namespace*, removing its least valuable
         ones (the same measure as `_evict`: importance, use and recency). Nothing
@@ -1203,14 +1553,10 @@ class ZettelMemory:
             ((value(z), zid) for zid, z in self._zettels.items() if z.namespace == namespace),
             reverse=True,
         )
-        removed = 0
+        victims: list[str] = []
         while len(mine) > max(0, int(keep)):
-            _, zid = mine.pop()
-            if self.delete(zid, namespace=namespace):
-                removed += 1
-        if removed:
-            self._backend.needs_rebuild = True
-        return removed
+            victims.append(mine.pop()[1])
+        return self._delete_many(victims, namespace=namespace)
 
 
 # ------------------------------------------------------------------

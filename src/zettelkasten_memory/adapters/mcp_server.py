@@ -38,9 +38,11 @@ Exposes these tools to the LLM:
     - memory_delete: Delete a memory
     - memory_connections: Get connected memories (graph traversal)
     - memory_stats: Get memory statistics
+    - memory_clear: Delete every memory of the namespace (needs confirm=true)
     - memory_graph: The link graph and the most used memories, as data
     - memory_reflect: Gather what memory knows about a topic (to summarize)
     - memory_prune: Find/delete stale, low-value memories (dry run by default)
+    - memory_erase: Erase what a person wrote or what mentions them (dry run by default)
 
 Supported providers (--provider):
     tfidf               Zero config, no API keys (default)
@@ -108,8 +110,10 @@ def create_mcp_server(
 
     mcp = FastMCP(name)
 
-    def _persist() -> None:
-        _tools.persist_memory(mem, persist_path, encrypt=encrypt)
+    def _session():
+        # holds the store's lock for the call, re-reads it if another process
+        # wrote it, and saves on the way out if the call changed anything
+        return _tools.session(mem, persist_path, encrypt=encrypt)
 
     @mcp.tool()
     def memory_store(
@@ -135,19 +139,19 @@ def create_mcp_server(
                 (e.g. an image path), the caption/description to index on instead.
         """
         try:
-            result = _tools.store(
-                mem,
-                content,
-                tags,
-                importance,
-                metadata,
-                content_type,
-                search_text,
-                namespace=bound_ns,
-            )
+            with _session():
+                result = _tools.store(
+                    mem,
+                    content,
+                    tags,
+                    importance,
+                    metadata,
+                    content_type,
+                    search_text,
+                    namespace=bound_ns,
+                )
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
-        _persist()
         return json.dumps(result)
 
     @mcp.tool()
@@ -162,9 +166,9 @@ def create_mcp_server(
             limit: Max number of results (default 5).
             content_type: Optionally restrict to one content type (e.g. "code").
         """
-        return json.dumps(
-            _tools.search(mem, query, limit, content_type, namespace=bound_ns), indent=2
-        )
+        with _session():
+            found = _tools.search(mem, query, limit, content_type, namespace=bound_ns)
+        return json.dumps(found, indent=2)
 
     @mcp.tool()
     def memory_get(memory_id: str) -> str:
@@ -173,7 +177,8 @@ def create_mcp_server(
         Args:
             memory_id: The ID returned when the memory was stored.
         """
-        return json.dumps(_tools.get(mem, memory_id, namespace=bound_ns), indent=2)
+        with _session():
+            return json.dumps(_tools.get(mem, memory_id, namespace=bound_ns), indent=2)
 
     @mcp.tool()
     def memory_delete(memory_id: str) -> str:
@@ -182,8 +187,8 @@ def create_mcp_server(
         Args:
             memory_id: The ID of the memory to delete.
         """
-        result = _tools.delete(mem, memory_id, namespace=bound_ns)
-        _persist()
+        with _session():
+            result = _tools.delete(mem, memory_id, namespace=bound_ns)
         return json.dumps(result)
 
     @mcp.tool()
@@ -197,12 +202,15 @@ def create_mcp_server(
             memory_id: Starting memory ID.
             depth: How many hops to traverse (default 1).
         """
-        return json.dumps(_tools.connections(mem, memory_id, depth, namespace=bound_ns), indent=2)
+        with _session():
+            found = _tools.connections(mem, memory_id, depth, namespace=bound_ns)
+        return json.dumps(found, indent=2)
 
     @mcp.tool()
     def memory_stats() -> str:
         """Get memory statistics — total count, connections, index state."""
-        return json.dumps(_tools.stats(mem, namespace=bound_ns), indent=2)
+        with _session():
+            return json.dumps(_tools.stats(mem, namespace=bound_ns), indent=2)
 
     @mcp.tool()
     def memory_clear(confirm: bool = False) -> str:
@@ -214,9 +222,8 @@ def create_mcp_server(
         Args:
             confirm: Must be true for anything to be deleted.
         """
-        result = _tools.clear(mem, confirm, namespace=bound_ns)
-        if result.get("deleted"):
-            _persist()
+        with _session():
+            result = _tools.clear(mem, confirm, namespace=bound_ns)
         return json.dumps(result, indent=2)
 
     @mcp.tool()
@@ -230,7 +237,8 @@ def create_mcp_server(
             max_nodes: Most-connected memories to include (max 500).
             top: How many of the most accessed memories to list.
         """
-        return json.dumps(_tools.graph(mem, max_nodes, top, namespace=bound_ns), indent=2)
+        with _session():
+            return json.dumps(_tools.graph(mem, max_nodes, top, namespace=bound_ns), indent=2)
 
     @mcp.tool()
     def memory_reflect(topic: str, limit: int = 10) -> str:
@@ -243,7 +251,8 @@ def create_mcp_server(
             topic: The subject to reflect on (natural language).
             limit: Max memories to gather (default 10).
         """
-        return json.dumps(_tools.reflect(mem, topic, limit, namespace=bound_ns), indent=2)
+        with _session():
+            return json.dumps(_tools.reflect(mem, topic, limit, namespace=bound_ns), indent=2)
 
     @mcp.tool()
     def memory_prune(
@@ -263,9 +272,38 @@ def create_mcp_server(
             limit: Max candidates to return/delete (default 20).
             dry_run: When True (default), report only; when False, delete.
         """
-        result = _tools.prune(mem, max_age_days, min_importance, limit, dry_run, namespace=bound_ns)
-        if result.get("removed"):
-            _persist()
+        with _session():
+            result = _tools.prune(
+                mem, max_age_days, min_importance, limit, dry_run, namespace=bound_ns
+            )
+        return json.dumps(result, indent=2)
+
+    @mcp.tool()
+    def memory_erase(
+        written_by: str | None = None,
+        contains: str | None = None,
+        tags: list[str] | None = None,
+        dry_run: bool = True,
+    ) -> str:
+        """Erase memories written by someone or mentioning something.
+
+        For a request to forget a person: erases every memory of this namespace
+        written by *written_by* and/or that mentions *contains* (a name, an
+        email address, ...), and carries all *tags*, together with the links
+        other memories had to them. A dry run by default: it reports what
+        matches. Set dry_run=False to delete.
+
+        Args:
+            written_by: Only memories whose author (metadata "author") is this.
+            contains: Only memories mentioning this text (case-insensitive).
+            tags: Only memories carrying all of these tags.
+            dry_run: When True (default), report only; when False, delete.
+        """
+        try:
+            with _session():
+                result = _tools.erase(mem, written_by, contains, tags, dry_run, namespace=bound_ns)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
         return json.dumps(result, indent=2)
 
     return mcp

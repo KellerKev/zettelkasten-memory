@@ -40,7 +40,7 @@ def test_compress_decompress_serialization_roundtrip(ollama_embed_fn):
     np.testing.assert_array_equal(restored.codes, compressed.codes)
     np.testing.assert_array_equal(restored.mins, compressed.mins)
     np.testing.assert_array_equal(restored.scales, compressed.scales)
-    np.testing.assert_array_equal(restored.residual_bits, compressed.residual_bits)
+    np.testing.assert_array_equal(restored.unpacked_codes(), compressed.unpacked_codes())
 
 
 # ------------------------------------------------------------------
@@ -115,15 +115,16 @@ def test_compression_ratio(ollama_embed_fn, ollama_dim):
     compressed = compressor.compress(vecs)
 
     original_bytes = vecs.shape[0] * vecs.shape[1] * 4  # float32
-    compressed_bytes = (
-        compressed.codes.nbytes
-        + compressed.mins.nbytes
-        + compressed.scales.nbytes
-        + compressed.residual_bits.nbytes
-    )
+    compressed_bytes = compressed.codes.nbytes + compressed.mins.nbytes + compressed.scales.nbytes
+    assert compressed_bytes == compressed.nbytes()
 
+    # 4-bit codes packed two per byte + 8 bytes (min, scale) per vector: the
+    # module docstring's "6-8x" holds from 128 dimensions up
     ratio = original_bytes / compressed_bytes
-    assert ratio >= 2.5, f"Compression ratio {ratio:.1f}x, expected >= 2.5x"
+    expected = (4 * ollama_dim) / ((ollama_dim + 1) // 2 + 8)
+    assert ratio == pytest.approx(expected)
+    if ollama_dim >= 128:
+        assert ratio >= 6.0, f"Compression ratio {ratio:.1f}x, expected >= 6x"
 
 
 # ------------------------------------------------------------------
@@ -212,3 +213,104 @@ def test_compressor_config_roundtrip():
     assert restored.n_bits == 3
     assert restored.proj_dim == 128
     assert restored.seed == 77
+
+
+# ------------------------------------------------------------------
+# Measured properties (no embedding server needed)
+# ------------------------------------------------------------------
+
+
+def _clustered(n, dim, seed=0, clusters=60, noise=0.6):
+    rng = np.random.default_rng(seed)
+    centers = rng.standard_normal((clusters, dim))
+    x = centers[rng.integers(0, clusters, n)] + noise * rng.standard_normal((n, dim))
+    return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32), centers, rng
+
+
+@pytest.mark.parametrize("dim", [7, 128, 384])
+def test_packing_roundtrip_any_dim(dim):
+    rng = np.random.default_rng(dim)
+    vecs = rng.standard_normal((5, dim)).astype(np.float32)
+    c = TurboQuantCompressor()
+    cv = c.compress(vecs)
+    assert cv.packed and cv.codes.shape == (5, (dim + 1) // 2)
+    codes = cv.unpacked_codes()
+    assert codes.shape == (5, dim) and codes.max() <= 15
+    restored = CompressedVectors.from_dict(cv.to_dict())
+    np.testing.assert_array_equal(restored.unpacked_codes(), codes)
+    q = rng.standard_normal(dim).astype(np.float32)
+    np.testing.assert_allclose(c.asymmetric_search(q, restored), c.asymmetric_search(q, cv))
+
+
+def test_sizes_match_documented_ratios():
+    """The ratios quoted in the compression module docstring."""
+    for dim, documented in [(128, 7.1), (384, 7.7), (768, 7.8), (1536, 7.9)]:
+        vecs = np.random.default_rng(0).standard_normal((10, dim)).astype(np.float32)
+        ratio = TurboQuantCompressor().compress(vecs).ratio_vs_float32()
+        assert ratio == pytest.approx(documented, abs=0.05), (dim, ratio)
+
+
+def test_eight_bit_codes_are_not_packed():
+    vecs = np.random.default_rng(1).standard_normal((4, 32)).astype(np.float32)
+    cv = TurboQuantCompressor(n_bits=8).compress(vecs)
+    assert not cv.packed and cv.codes.shape == (4, 32)
+    restored = CompressedVectors.from_dict(cv.to_dict())
+    np.testing.assert_array_equal(restored.codes, cv.codes)
+
+
+def test_legacy_unpacked_store_still_loads():
+    """A store written before packing (one code per byte, plus QJL residual
+    fields) loads, packs itself and scores the same."""
+    import base64
+
+    vecs, _, rng = _clustered(20, 64)
+    c = TurboQuantCompressor()
+    cv = c.compress(vecs)
+    legacy = cv.to_dict()
+    codes = cv.unpacked_codes()
+    legacy.update(
+        codes=base64.b64encode(codes.tobytes()).decode(),
+        codes_shape=list(codes.shape),
+        residual_seed=43,
+        residual_bits=base64.b64encode(np.zeros((20, 8), np.uint8).tobytes()).decode(),
+        residual_bits_shape=[20, 8],
+        proj_dim=64,
+    )
+    del legacy["packed"], legacy["n_bits"]
+    restored = CompressedVectors.from_dict(legacy)
+    assert restored.packed
+    q = rng.standard_normal(64).astype(np.float32)
+    np.testing.assert_allclose(c.asymmetric_search(q, restored), c.asymmetric_search(q, cv))
+
+
+def test_recall_on_clustered_vectors_is_what_the_docs_say():
+    """Re-measures the docstring's ranking claim: about 80% of the exact top 10
+    is in the compressed top 10 on dense clustered data, and the exact top 10
+    is inside the compressed top 50."""
+    dim, k = 384, 10
+    x, centers, rng = _clustered(3000, dim)
+    q = centers[rng.integers(0, len(centers), 100)] + 0.6 * rng.standard_normal((100, dim))
+    q = (q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32)
+    c = TurboQuantCompressor()
+    cv = c.compress(x)
+    at10, in50 = [], []
+    for qv in q:
+        exact = set(np.argsort(-(x @ qv))[:k])
+        order = np.argsort(-c.asymmetric_search(qv, cv))
+        at10.append(len(exact & set(order[:k])) / k)
+        in50.append(len(exact & set(order[:50])) / k)
+    assert 0.72 <= np.mean(at10) <= 0.9, np.mean(at10)
+    assert np.mean(in50) >= 0.99
+
+
+def test_take_and_concat_rows():
+    vecs, _, rng = _clustered(10, 48)
+    c = TurboQuantCompressor()
+    whole = c.compress(vecs)
+    joined = c.compress(vecs[:6]).concat(c.compress(vecs[6:]))
+    np.testing.assert_array_equal(joined.codes, whole.codes)
+    kept = whole.take(np.array([0, 2, 9]))
+    assert kept.n_vectors == 3
+    np.testing.assert_array_equal(kept.unpacked_codes(), whole.unpacked_codes()[[0, 2, 9]])
+    with pytest.raises(ValueError):
+        whole.concat(TurboQuantCompressor(seed=1).compress(vecs[:2]))
