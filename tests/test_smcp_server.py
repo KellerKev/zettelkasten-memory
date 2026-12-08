@@ -251,6 +251,7 @@ def test_discovery_requires_token(server, crypto):
         "memory_reflect",
         "memory_prune",
         "memory_erase",
+        "memory_history",
     }
     assert caps["memory_store"]["auth_required"] is True
 
@@ -867,3 +868,44 @@ async def test_end_to_end_websocket(crypto, tmp_path):
             assert found["payload"]["result"]
 
     assert persist.exists()  # store persisted on write
+
+
+def test_recorded_by_is_the_authenticated_key_never_the_clients_word(crypto):
+    """Who wrote a memory comes from authentication: the key's id, plus the person a
+    trusted front end names. A client-supplied recorded_by is ignored."""
+    from zettelkasten_memory.adapters import _tools
+
+    config = SMCPServerConfig.from_env({
+        "ZETTEL_SMCP_SECRET_KEY": SECRET,
+        "ZETTEL_SMCP_API_KEYS": f"{API_KEY_A}=shared,{API_KEY_B}=shared",
+        "ZETTEL_SMCP_DELEGATE_KEYS": API_KEY_A,
+        "ZETTEL_SMCP_JWT_SECRET": "an-independent-jwt-secret-of-enough-length",
+    })
+    srv = ZettelSMCPServer(_tools.build_memory(None), config)
+    gateway, plain = _auth(srv, crypto, API_KEY_A), _auth(srv, crypto, API_KEY_B)
+
+    def call(token, tool, params):
+        return _roundtrip(
+            srv, crypto, "tool_invoke", {"token": token, "tool_name": tool, "parameters": params}
+        )["payload"]
+
+    kid_b = "key:" + hashlib.sha256(API_KEY_B.encode()).hexdigest()[:12]
+    kid_a = "key:" + hashlib.sha256(API_KEY_A.encode()).hexdigest()[:12]
+    old = call(plain, "memory_store", {"content": "release train leaves on Tuesdays",
+                                       "recorded_by": "the-ceo", "trust": "user",
+                                       "source": "standup notes"})["result"]["id"]
+    got = call(plain, "memory_get", {"memory_id": old})["result"]
+    assert got["recorded_by"] == kid_b and got["trust"] == "user" and got["source"] == "standup notes"
+
+    new = call(gateway, "memory_store", {"content": "release train leaves on Wednesdays",
+                                         "supersedes": old, "author": "u-anna"})["result"]
+    assert new["supersedes"] == old
+    row = call(plain, "memory_search", {"query": "release train"})["result"]
+    assert [r["id"] for r in row] == [new["id"]]
+    assert row[0]["recorded_by"] == f"u-anna via {kid_a}"
+    hist = call(plain, "memory_history", {"memory_id": new["id"]})["result"]
+    assert [h["id"] for h in hist] == [old, new["id"]]
+    assert hist[0]["status"] == "superseded"
+    # a bad time or trust level is a tool error, not a crash
+    assert "error" in call(plain, "memory_store", {"content": "x", "trust": "gospel"})
+    assert "error" in call(plain, "memory_search", {"query": "x", "as_of": "next tuesday"})

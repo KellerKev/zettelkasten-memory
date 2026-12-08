@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import hmac as _hmac
 import json
 import logging
@@ -438,6 +439,8 @@ class ZettelSMCPServer:
             {
                 "client_id": f"ns:{namespace}",
                 "ns": namespace,
+                # which key this is, without the key: recorded with what it writes
+                "kid": "key:" + hashlib.sha256(api_key.encode()).hexdigest()[:12],
                 "dlg": delegate,
                 "adm": admin,
                 "permissions": ["tool_invoke", "discovery"],
@@ -546,7 +549,11 @@ class ZettelSMCPServer:
             # one call at a time against the store file: re-read it if another
             # process wrote it, save on the way out if this call changed it
             with _tools.session(self.memory, self.persist_path, self.encrypt):
-                result = self._dispatch(tool_name, parameters, namespace, author)
+                # who is writing, as authenticated: the key, and the person a
+                # trusted front end says it acts for. Never the client's word.
+                kid = str(claims.get("kid") or f"ns:{claims['ns']}")
+                writer = f"{author} via {kid}" if author else kid
+                result = self._dispatch(tool_name, parameters, namespace, author, writer)
         except (ValueError, KeyError, TypeError) as exc:
             return self._error(message["id"], f"Tool execution failed: {exc}")
         except (StoreLockedError, StoreConflictError) as exc:
@@ -572,7 +579,12 @@ class ZettelSMCPServer:
         return {"cap": self.config.namespace_cap, "when_full": "forget"}
 
     def _dispatch(
-        self, tool_name: str, params: dict[str, Any], namespace: str, author: str | None = None
+        self,
+        tool_name: str,
+        params: dict[str, Any],
+        namespace: str,
+        author: str | None = None,
+        writer: str = "",
     ) -> Any:
         mem = self.memory
         if tool_name == "memory_store":
@@ -588,6 +600,7 @@ class ZettelSMCPServer:
                 # what everybody reads takes no personal data; a person's own memory may
                 text = " ".join(
                     [str(params.get("content") or ""), str(params.get("search_text") or ""),
+                     str(params.get("source") or ""), str(params.get("source_text") or ""),
                      " ".join(str(t) for t in (params.get("tags") or [])),
                      json.dumps(metadata, default=str)]
                 )
@@ -621,7 +634,14 @@ class ZettelSMCPServer:
                 metadata,
                 str(params.get("content_type", "text")),
                 params.get("search_text"),
+                params.get("supersedes"),
+                params.get("valid_from"),
+                params.get("valid_until"),
+                params.get("source"),
+                params.get("source_text"),
+                params.get("trust"),
                 namespace=namespace,
+                recorded_by=writer,
             )
             if not protected and not document and self.config.namespace_cap:
                 gone = mem.evict_namespace(namespace, self.config.namespace_cap)
@@ -631,12 +651,17 @@ class ZettelSMCPServer:
             return result
         if tool_name in ("memory_search", "memory_get", "memory_connections", "memory_reflect"):
             self._reads_dirty = True
+        if tool_name == "memory_history":
+            return _tools.history(mem, str(params["memory_id"]), namespace=namespace)
         if tool_name == "memory_search":
             return _tools.search(
                 mem,
                 str(params["query"]),
                 int(params.get("limit", 5)),
                 params.get("content_type"),
+                params.get("as_of"),
+                bool(params.get("include_history", False)),
+                params.get("trust"),
                 namespace=namespace,
             )
         if tool_name == "memory_get":

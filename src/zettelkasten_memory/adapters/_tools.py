@@ -165,6 +165,54 @@ def session(
 # ------------------------------------------------------------------
 
 
+def parse_time(value: Any) -> float | None:
+    """A tool's time argument: Unix seconds, or an ISO 8601 date/time
+    ("2026-12-31", "2026-12-31T18:00:00+01:00"; no zone means UTC). None/""
+    is None. Raises ValueError otherwise."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("a time must be Unix seconds or an ISO 8601 date")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    from datetime import datetime, timezone
+
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"not a time: {text!r} (use ISO 8601 or Unix seconds)") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _row(z, score: float | None = None) -> dict[str, Any]:
+    """A memory as tools return it: content, provenance and time status."""
+    row: dict[str, Any] = {"id": z.id, "content": z.content}
+    if score is not None:
+        row["score"] = round(float(score), 4)
+    row.update(
+        tags=sorted(z.tags),
+        metadata=dict(z.metadata or {}),
+        connections=len(z.connections),
+        status=z.status(),
+        created_at=z.created_at,
+    )
+    for name in ("valid_from", "valid_until", "supersedes", "superseded_by",
+                 "source", "trust", "recorded_by"):
+        value = getattr(z, name)
+        if value not in (None, ""):
+            row[name] = value
+    if z.source_text:
+        row["has_source_text"] = True  # the original is returned by memory_get
+    return row
+
+
 def store(
     mem: ZettelMemory,
     content: str,
@@ -173,9 +221,18 @@ def store(
     metadata: dict[str, str] | None = None,
     content_type: str = "text",
     search_text: str | None = None,
+    supersedes: str | None = None,
+    valid_from: Any = None,
+    valid_until: Any = None,
+    source: str | None = None,
+    source_text: str | None = None,
+    trust: str | None = None,
     *,
     namespace: str,
+    recorded_by: str = "",
 ) -> dict[str, Any]:
+    """Store a memory. *recorded_by* comes from the server (who the caller
+    authenticated as), never from the tool arguments."""
     zettel = mem.add(
         content,
         tags=set(tags) if tags else None,
@@ -184,12 +241,30 @@ def store(
         namespace=namespace,
         content_type=content_type or "text",
         search_text=search_text,
+        supersedes=supersedes or None,
+        valid_from=parse_time(valid_from),
+        valid_until=parse_time(valid_until),
+        source=str(source or ""),
+        source_text=str(source_text or ""),
+        trust=str(trust or ""),
+        recorded_by=recorded_by,
     )
-    return {
+    result: dict[str, Any] = {
         "id": zettel.id,
         "connections": sorted(zettel.connections),
         "tags": sorted(zettel.tags),
     }
+    if zettel.supersedes:
+        result["supersedes"] = zettel.supersedes
+    similar = mem.similar_current(zettel.id)
+    if similar:
+        # looks like the same fact as these current memories: if this replaces
+        # one, store again with supersedes=<id> (or delete the duplicate)
+        result["possibly_outdated"] = [
+            {"id": cid, "similarity": round(sim, 3), "content": mem.get(cid, namespace=namespace).content}
+            for cid, sim in similar
+        ]
+    return result
 
 
 def search(
@@ -197,29 +272,35 @@ def search(
     query: str,
     limit: int = 5,
     content_type: str | None = None,
+    as_of: Any = None,
+    include_history: bool = False,
+    trust: list[str] | None = None,
     *,
     namespace: str,
 ) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), MAX_LIMIT))
-    results = mem.search(query, limit=limit, namespace=namespace, content_type=content_type)
-    return [
-        {
-            "id": r.zettel.id,
-            "content": r.zettel.content,
-            "score": round(r.score, 4),
-            "tags": sorted(r.zettel.tags),
-            "metadata": dict(r.zettel.metadata or {}),
-            "connections": len(r.zettel.connections),
-        }
-        for r in results
-    ]
+    results = mem.search(
+        query,
+        limit=limit,
+        namespace=namespace,
+        content_type=content_type,
+        as_of=parse_time(as_of),
+        include_history=bool(include_history),
+        trust=trust if trust else None,
+    )
+    return [_row(r.zettel, r.score) for r in results]
+
+
+def history(mem: ZettelMemory, memory_id: str, *, namespace: str) -> list[dict[str, Any]]:
+    """Every version of the fact *memory_id* belongs to, oldest first."""
+    return [_row(z) for z in mem.history(memory_id, namespace=namespace)]
 
 
 def get(mem: ZettelMemory, memory_id: str, *, namespace: str) -> dict[str, Any]:
     z = mem.get(memory_id, namespace=namespace)
     if z is None:
         return {"error": "Memory not found"}
-    return z.to_dict()
+    return {**z.to_dict(), "status": z.status()}
 
 
 def delete(mem: ZettelMemory, memory_id: str, *, namespace: str) -> dict[str, Any]:
@@ -307,6 +388,8 @@ def graph(
             "accessed_at": z.accessed_at,
             "connections": len(z.connections),
             "author": str((z.metadata or {}).get("author") or ""),
+            "status": z.status(),
+            "superseded_by": z.superseded_by,
         }
 
     rows = [row(z) for z in nodes]
@@ -373,7 +456,13 @@ def prune(
 # SMCP capability descriptions (JSON-schema-flavored, mirrors the MCP tools)
 TOOL_SPECS: dict[str, dict[str, Any]] = {
     "memory_store": {
-        "description": "Store a new memory. Returns the memory ID.",
+        "description": (
+            "Store a new memory. Returns its ID, and possibly_outdated: current memories "
+            "that look like the same fact. If the new memory replaces an earlier one, "
+            "pass supersedes=<its id>: the old one is kept as history but no longer "
+            "returned by searches. Say where it came from: source, source_text (the "
+            "original, when content is a summary), trust (user | agent | tool | external)."
+        ),
         "parameters": {
             "content": {"type": "string", "required": True},
             "tags": {"type": "array", "items": "string"},
@@ -381,15 +470,32 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "metadata": {"type": "object"},
             "content_type": {"type": "string", "default": "text"},
             "search_text": {"type": "string"},
+            "supersedes": {"type": "string"},
+            "valid_from": {"type": "string", "description": "ISO 8601 or Unix seconds"},
+            "valid_until": {"type": "string", "description": "ISO 8601 or Unix seconds"},
+            "source": {"type": "string"},
+            "source_text": {"type": "string"},
+            "trust": {"type": "string", "enum": ["user", "agent", "tool", "external"]},
         },
     },
     "memory_search": {
-        "description": "Search memories by semantic similarity.",
+        "description": (
+            "Search memories by semantic similarity. Returns current memories only, "
+            "unless as_of (what held at that time) or include_history is given; trust "
+            "limits results to those trust levels."
+        ),
         "parameters": {
             "query": {"type": "string", "required": True},
             "limit": {"type": "integer", "default": 5},
             "content_type": {"type": "string"},
+            "as_of": {"type": "string", "description": "ISO 8601 or Unix seconds"},
+            "include_history": {"type": "boolean", "default": False},
+            "trust": {"type": "array", "items": "string"},
         },
+    },
+    "memory_history": {
+        "description": "Every version of a fact, oldest first: what it replaced and what replaced it.",
+        "parameters": {"memory_id": {"type": "string", "required": True}},
     },
     "memory_get": {
         "description": "Get a specific memory by its ID.",

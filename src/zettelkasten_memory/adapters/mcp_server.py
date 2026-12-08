@@ -33,7 +33,8 @@ Or configure in Claude Code's settings (~/.claude/settings.json):
 
 Exposes these tools to the LLM:
     - memory_store: Save a new memory
-    - memory_search: Search memories by query
+    - memory_search: Search memories by query (current ones, or as of a time)
+    - memory_history: Every version of a fact (what replaced what)
     - memory_get: Get a specific memory by ID
     - memory_delete: Delete a memory
     - memory_connections: Get connected memories (graph traversal)
@@ -115,6 +116,11 @@ def create_mcp_server(
         # wrote it, and saves on the way out if the call changed anything
         return _tools.session(mem, persist_path, encrypt=encrypt)
 
+    # who wrote a memory, as this process knows it: stdio MCP has no
+    # authentication, so it is the operator's label for the agent, never a
+    # tool argument
+    recorded_by = os.environ.get("ZETTEL_AGENT") or "mcp-stdio"
+
     @mcp.tool()
     def memory_store(
         content: str,
@@ -123,11 +129,23 @@ def create_mcp_server(
         metadata: dict[str, str] | None = None,
         content_type: str = "text",
         search_text: str | None = None,
+        supersedes: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
+        source: str | None = None,
+        source_text: str | None = None,
+        trust: str | None = None,
     ) -> str:
-        """Store a new memory. Returns the memory ID.
+        """Store a new memory. Returns its ID.
 
         Use this to remember facts, decisions, user preferences, project context,
         or anything that should persist across conversations.
+
+        When a fact changes (a new decision, a moved deadline, a changed
+        preference), pass the old memory's id as supersedes: the old one stays
+        as history but searches stop returning it. The result's
+        possibly_outdated lists current memories that look like the same fact;
+        if one of them is now wrong, store again superseding it.
 
         Args:
             content: The text to remember.
@@ -137,6 +155,14 @@ def create_mcp_server(
             content_type: Kind of content — "text" (default), "code", "data", "image", ...
             search_text: For non-text content whose raw content isn't searchable
                 (e.g. an image path), the caption/description to index on instead.
+            supersedes: ID of the memory this one replaces.
+            valid_from: When the fact starts to hold (ISO 8601 date/time or Unix seconds).
+            valid_until: When it stops holding, e.g. the end of an on-call week.
+            source: Where it came from: "user", a URL, a file path, "tool:<name>", ...
+            source_text: The original text, verbatim, when content summarizes it.
+            trust: "user" (the user said it), "agent" (your own conclusion),
+                "tool" (a tool's output) or "external" (web pages, documents,
+                mail: anyone could have written it).
         """
         try:
             with _session():
@@ -148,27 +174,70 @@ def create_mcp_server(
                     metadata,
                     content_type,
                     search_text,
+                    supersedes,
+                    valid_from,
+                    valid_until,
+                    source,
+                    source_text,
+                    trust,
                     namespace=bound_ns,
+                    recorded_by=recorded_by,
                 )
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps(result)
 
     @mcp.tool()
-    def memory_search(query: str, limit: int = 5, content_type: str | None = None) -> str:
+    def memory_search(
+        query: str,
+        limit: int = 5,
+        content_type: str | None = None,
+        as_of: str | None = None,
+        include_history: bool = False,
+        trust: list[str] | None = None,
+    ) -> str:
         """Search memories by semantic similarity.
 
-        Returns the most relevant memories for the given query, ranked by
-        a combination of text similarity, importance, recency, and connections.
+        Returns the most relevant current memories for the given query, ranked
+        by a combination of text similarity, importance, recency, and
+        connections. Each result carries its status and provenance (source,
+        trust, recorded_by).
 
         Args:
             query: What to search for (natural language).
             limit: Max number of results (default 5).
             content_type: Optionally restrict to one content type (e.g. "code").
+            as_of: Return what held at this time instead (ISO 8601 or Unix seconds).
+            include_history: Also return superseded and expired memories.
+            trust: Only these trust levels, e.g. ["user", "agent"] to leave out
+                external and tool content.
+        """
+        try:
+            with _session():
+                found = _tools.search(
+                    mem,
+                    query,
+                    limit,
+                    content_type,
+                    as_of,
+                    include_history,
+                    trust,
+                    namespace=bound_ns,
+                )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+        return json.dumps(found, indent=2)
+
+    @mcp.tool()
+    def memory_history(memory_id: str) -> str:
+        """Every version of a fact, oldest first: what the memory replaced and
+        what replaced it.
+
+        Args:
+            memory_id: Any version's ID.
         """
         with _session():
-            found = _tools.search(mem, query, limit, content_type, namespace=bound_ns)
-        return json.dumps(found, indent=2)
+            return json.dumps(_tools.history(mem, memory_id, namespace=bound_ns), indent=2)
 
     @mcp.tool()
     def memory_get(memory_id: str) -> str:
