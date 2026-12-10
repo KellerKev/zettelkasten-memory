@@ -124,12 +124,14 @@ def test_a_client_must_pin_or_record_the_key():
         SMCPClient("http://x", "key-a", server_key="ab" * 32)
 
 
-def test_trust_on_first_use_records_then_enforces(tmp_path):
+def test_trust_on_first_use_records_then_enforces(tmp_path, caplog):
     srv = _server(tmp_path)
     known = tmp_path / "known_keys"
     with running(srv) as port:
         url = f"ws://127.0.0.1:{port}"
-        _connect(url, "key-a", known_keys=known)
+        with caplog.at_level("WARNING"):
+            _connect(url, "key-a", known_keys=known)
+        assert "trust on first use" in caplog.text and _pin(srv) in caplog.text
         assert known.read_text().split() == [url, _pin(srv)]
         _connect(url, "key-a", known_keys=known)  # same key: fine
         known.write_text(f"{url} {'cd' * 32}\n")

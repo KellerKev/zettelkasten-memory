@@ -1,8 +1,9 @@
-"""SMCP 4.0 test vectors (smcp repo docs/SMCP_PROTOCOL.md §10, tests/smcp4_vectors.json).
+"""SMCP 4.0 test vectors, as published in the SMCP repo (docs/SMCP_PROTOCOL.md §10,
+tests/smcp_v4_vectors.json; copied here unchanged).
 
-Recomputed here from the spec's description with bare primitives, not through
-smcp_v4, so the specification and the implementation are checked against each
-other; then smcp_v4 is checked to reproduce the vectors."""
+Recomputed from the spec's description with bare primitives, not through
+smcp_v4, so the specification and this implementation are checked against each
+other; then smcp_v4 is checked to reproduce them."""
 
 from __future__ import annotations
 
@@ -29,7 +30,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: E402
 
 from zettelkasten_memory.adapters import smcp_v4 as v4  # noqa: E402
 
-V = json.loads((Path(__file__).parent / "smcp4_vectors.json").read_text())
+V = json.loads((Path(__file__).parent / "smcp_v4_vectors.json").read_text())
+K = V["keys"]
 
 
 def _pub(priv) -> str:
@@ -40,103 +42,107 @@ def _pub(priv) -> str:
     )
 
 
+def _x(name: str) -> X25519PrivateKey:
+    return X25519PrivateKey.from_private_bytes(bytes.fromhex(K[name]))
+
+
 def test_vectors_follow_from_the_spec():
-    i = V["inputs"]
-    server = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(i["server_identity_seed"]))
-    client = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(i["client_identity_seed"]))
-    c_eph = X25519PrivateKey.from_private_bytes(bytes.fromhex(i["client_eph_private"]))
-    s_eph = X25519PrivateKey.from_private_bytes(bytes.fromhex(i["server_eph_private"]))
+    server = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(K["server_identity_seed_hex"]))
+    client = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(K["client_identity_seed_hex"]))
+    c_eph, s_eph = _x("client_ephemeral_private_hex"), _x("server_ephemeral_private_hex")
+    hello, answer = V["hello"], V["answer"]
+    assert _pub(server) == K["server_key"] == answer["server_key"]
+    assert _pub(client) == K["client_key"]
+    assert hello["eph"] == _pub(c_eph) and answer["eph"] == _pub(s_eph)
 
-    assert V["hello"]["eph"] == _pub(c_eph) and V["answer"]["eph"] == _pub(s_eph)
-    assert V["answer"]["server_key"] == _pub(server)
-
-    # §10.4 transcript: nine lines
+    # §10.2: the transcript, nine lines
     t = "\n".join(
         [
             "smcp-4",
-            i["client_id"],
-            i["client_nonce"],
-            _pub(c_eph),
-            ",".join(i["versions"]),
-            i["node_id"],
-            i["server_nonce"],
-            _pub(s_eph),
-            _pub(server),
+            hello["client_id"],
+            hello["nonce"],
+            hello["eph"],
+            ",".join(hello["versions"]),
+            answer["node_id"],
+            answer["nonce"],
+            answer["eph"],
+            answer["server_key"],
         ]
     ).encode("ascii")
     assert t.decode() == V["transcript"]
-    Ed25519PublicKey.from_public_bytes(bytes.fromhex(_pub(server))).verify(
-        bytes.fromhex(V["answer"]["sig"]), b"smcp-4 server\n" + t
+    assert V["server_signed"].encode() == b"smcp-4 server\n" + t
+    assert V["client_signed"].encode() == b"smcp-4 client\n" + t
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(answer["server_key"])).verify(
+        bytes.fromhex(answer["sig"]), b"smcp-4 server\n" + t
     )
-    assert V["client_proof"]["client_key"] == _pub(client)
-    Ed25519PublicKey.from_public_bytes(bytes.fromhex(_pub(client))).verify(
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(K["client_key"])).verify(
         bytes.fromhex(V["client_proof"]["client_sig"]), b"smcp-4 client\n" + t
     )
 
-    # §10.5 keys
-    shared = c_eph.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(_pub(s_eph))))
-    assert shared == s_eph.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(_pub(c_eph))))
+    # §10.2: keys
+    shared = c_eph.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(answer["eph"])))
+    assert shared == s_eph.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(hello["eph"])))
+    assert shared.hex() == V["shared_secret_hex"]
     salt = hashlib.sha256(t).digest()
+    assert salt.hex() == V["salt_hex"] and salt.hex()[:32] == V["session_id"]
 
     def hkdf(info: str) -> bytes:
         return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info.encode()).derive(
             shared
         )
 
-    assert hkdf("smcp-4 c2s").hex() == V["key_c2s"] and hkdf("smcp-4 s2c").hex() == V["key_s2c"]
-    assert salt.hex()[:32] == V["session_id"]
+    keys = {"c2s": hkdf("smcp-4 c2s"), "s2c": hkdf("smcp-4 s2c")}
+    assert keys["c2s"].hex() == V["k_c2s_hex"] and keys["s2c"].hex() == V["k_s2c_hex"]
 
-    # §10.6 messages
-    for name, key in (("message_c2s", "key_c2s"), ("message_s2c", "key_s2c")):
-        m = V[name]
+    # §10.3: messages
+    assert V["messages"]
+    for m in V["messages"]:
         env = m["envelope"]
-        direction = name.split("_")[1]
         aad = (
-            f"smcp-4 {direction}\n{V['session_id']}\n{env['id']}\n{env['type']}\n"
+            f"smcp-4 {m['direction']}\n{V['session_id']}\n{env['id']}\n{env['type']}\n"
             f"{int(env['timestamp'])}\n{env['seq']}"
         ).encode()
         assert aad.decode() == m["aad"]
         blob = base64.b64decode(env["payload"]["ct"])
-        assert blob[:12].hex() == m["gcm_nonce"]
-        plain = AESGCM(bytes.fromhex(V[key])).decrypt(blob[:12], blob[12:], aad)
-        canonical = json.dumps(
-            m["plaintext_payload"], sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode()
-        assert plain == canonical
+        plain = AESGCM(keys[m["direction"]]).decrypt(blob[:12], blob[12:], aad)
+        assert plain.decode() == m["plaintext"]
+        payload = json.loads(plain)
+        assert (
+            plain
+            == json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode()
+        )
         assert env["encrypted"] is True and env["signature"] is None
 
 
 def test_smcp_v4_reproduces_the_vectors():
-    i = V["inputs"]
-    seed = lambda name: bytes.fromhex(i[name])  # noqa: E731
+    hello, answer = V["hello"], V["answer"]
     hs = v4.ClientHandshake(
-        i["client_id"],
-        identity=v4.identity_from_hex(i["client_identity_seed"]),
-        _eph=X25519PrivateKey.from_private_bytes(seed("client_eph_private")),
-        _nonce=i["client_nonce"],
+        hello["client_id"],
+        offered=hello["versions"],
+        identity=v4.identity_from_hex(K["client_identity_seed_hex"]),
+        _eph=_x("client_ephemeral_private_hex"),
+        _nonce=hello["nonce"],
     )
-    assert hs.hello() == V["hello"]
-    answer, server_session = v4.server_answer(
-        v4.identity_from_hex(i["server_identity_seed"]),
-        i["node_id"],
-        V["hello"],
-        _eph=X25519PrivateKey.from_private_bytes(seed("server_eph_private")),
-        _nonce=i["server_nonce"],
+    assert hs.hello() == hello
+    got, server_session = v4.server_answer(
+        v4.identity_from_hex(K["server_identity_seed_hex"]),
+        answer["node_id"],
+        hello,
+        _eph=_x("server_ephemeral_private_hex"),
+        _nonce=answer["nonce"],
     )
-    assert answer == V["answer"]
-    session = hs.finish(answer, pinned_server_keys=[V["answer"]["server_key"]])
+    assert {k: v for k, v in got.items()} == {k: v for k, v in answer.items() if k != "request_id"}
+    session = hs.finish(answer, pinned_server_keys=[K["server_key"]])
+    assert session.session_id == V["session_id"]
     assert hs.proof(session) == V["client_proof"]
-    m = V["message_c2s"]
-    env = session.wrap(
-        "auth",
-        m["plaintext_payload"],
-        msg_id=m["envelope"]["id"],
-        ts=m["envelope"]["timestamp"],
-        nonce=bytes.fromhex(m["gcm_nonce"]),
-    )
-    assert env == m["envelope"]
-    _, _, opened = server_session.unwrap(env, now=m["envelope"]["timestamp"])
-    assert server_session.verify_client(opened)["api_key"] == "example-api-key"
-    r = V["message_s2c"]
-    _, _, reply = session.unwrap(r["envelope"], now=r["envelope"]["timestamp"])
-    assert reply == r["plaintext_payload"]
+    for m in V["messages"]:
+        env = m["envelope"]
+        receiver = server_session if m["direction"] == "c2s" else session
+        _, mtype, payload = receiver.unwrap(env, now=env["timestamp"])
+        assert mtype == env["type"]
+        assert (
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            == m["plaintext"]
+        )

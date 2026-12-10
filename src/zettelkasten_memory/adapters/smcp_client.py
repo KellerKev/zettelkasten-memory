@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import ssl
 import sys
@@ -57,6 +58,8 @@ ENV = {
     "client_id": "ZETTEL_SMCP_CLIENT_ID",
     "ca_file": "ZETTEL_SMCP_CA_FILE",  # CA bundle for wss:// to a private CA
 }
+
+logger = logging.getLogger(__name__)
 
 #: re-authenticate this long before the session token expires
 TOKEN_MARGIN = 60.0
@@ -112,6 +115,14 @@ class KnownKeys:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(f"{url} {key}\n")
             os.chmod(self.path, 0o600)
+            # the spec asks that the user be told what was pinned (SMCP §10.1)
+            logger.warning(
+                "trust on first use: recorded server key %s for %s in %s; compare it with "
+                "the key the server logs (pubkey on its key file)",
+                key,
+                url,
+                self.path,
+            )
         elif known != key:
             raise SMCPError(
                 f"the server at {url} shows key {key}, but {known} is recorded in "
@@ -268,7 +279,8 @@ class SMCPClient:
         return rpayload
 
     async def _auth(self) -> None:
-        reply = await self._request("auth", {"api_key": self.api_key, "client_id": self.client_id})
+        # the server takes the client id from the handshake (SMCP §10.4)
+        reply = await self._request("auth", {"api_key": self.api_key})
         if reply.get("status") != "success" or not reply.get("token"):
             raise SMCPError(f"authentication failed: {reply}")
         self._token = reply["token"]
