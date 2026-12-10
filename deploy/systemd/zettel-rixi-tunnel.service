@@ -1,0 +1,25 @@
+# On the zettel host: register the server with a rixi gateway on the DMZ host
+# (outbound only). Agents reach it with `python -m gateway.client --route zettel-memory`.
+#   RIXI_GATEWAY_URL=ws://dmz.example.org:7100 (wss:// behind a TLS proxy) and
+#   RIXI_TUNNEL_SECRET in /etc/zettel/rixi.env
+#   (pip install into /opt/rixi from https://github.com/KellerKev/rixi: the rixi-tunnel command)
+
+[Unit]
+Description=rixi tunnel: zettel memory server -> rixi gateway
+After=network-online.target zettel-smcp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/zettel/rixi.env
+ExecStart=/opt/rixi/bin/rixi-tunnel connect --to ${RIXI_GATEWAY_URL} --target 127.0.0.1:8765 --node-id zettel-memory
+Restart=always
+RestartSec=10
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

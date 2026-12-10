@@ -8,14 +8,27 @@ authenticated identity: each API key maps to a namespace, the namespace is
 embedded in the JWT issued at auth, and every tool call is scoped to it.  A
 client-supplied ``namespace`` parameter is ignored.
 
-Run:
+Run (SMCP 4.0 only: no shared secret; docs/deployment.md for a full setup):
+    export ZETTEL_SMCP_V4_ONLY=1 ZETTEL_SMCP_IDENTITY_KEY=server.key
+    export ZETTEL_SMCP_API_KEY=<api key>
+    python -m zettelkasten_memory.adapters.smcp_server --persist memory.bin --encrypt
+    # clients: python -m zettelkasten_memory.adapters.smcp_client (pins the logged server key)
+
+Run (SMCP 3 as well):
     export ZETTEL_SMCP_SECRET_KEY=<shared secret>       # Fernet/HMAC channel
     export ZETTEL_SMCP_API_KEY=<api key>                # single tenant, or:
     export ZETTEL_SMCP_API_KEYS="key1=ns1,key2=ns2"     # multi-tenant map
     python -m zettelkasten_memory.adapters.smcp_server --persist memory.bin --encrypt
 
 All secrets come from environment variables (never CLI flags):
-    ZETTEL_SMCP_SECRET_KEY   shared secret for the encrypted channel (required)
+    ZETTEL_SMCP_IDENTITY_KEY  this server's Ed25519 key file (made on first use; its
+                             public key is logged for clients to pin): turns on 4.0
+    ZETTEL_SMCP_V4_ONLY      refuse version 3 (then no SECRET_KEY is needed)
+    ZETTEL_SMCP_CLIENT_KEYS  api_key=<client public key hex> pairs: that API key works
+                             only from a 4.0 session whose client proved that key
+    ZETTEL_SMCP_REQUIRE_CLIENT_KEY  refuse 4.0 clients that prove no key
+    ZETTEL_SMCP_SECRET_KEY   shared secret for the version 3 channel (required
+                             unless V4_ONLY)
     ZETTEL_SMCP_JWT_SECRET   JWT HS256 secret, independent of the channel secret
                              (required for multi-namespace servers; a
                              single-namespace server gets a random per-process
@@ -55,8 +68,9 @@ Plus the shared memory settings: ZETTEL_MEMORY_KEY (encryption at rest),
 ZETTEL_PII_KEY (camouflage), ZETTEL_NAMESPACE, ZETTEL_MAX_CONTENT_BYTES.
 
 There is no TLS termination here: bind to loopback or a cluster-internal
-address, or front with a TLS-terminating proxy/tunnel.  The SMCP envelope
-itself encrypts and authenticates every payload.
+address, or front with a TLS-terminating proxy/tunnel (deploy/).  The SMCP
+envelope itself encrypts and authenticates every payload.  ``GET /healthz`` on
+the same port answers status, node id and protocol versions.
 """
 
 from __future__ import annotations
@@ -833,19 +847,41 @@ class ZettelSMCPServer:
         except websockets.ConnectionClosed:
             logger.info("connection closed: %s", peer)
 
-    async def serve(self) -> None:
-        import websockets
+    def health(self) -> dict[str, Any]:
+        """What ``GET /healthz`` answers: enough for a load balancer, a container
+        health check or a tunnel watchdog, nothing about the memories."""
+        from zettelkasten_memory import __version__
 
-        async with websockets.serve(
+        versions = ["4.0"] if self.config.v4_only else (
+            [PROTOCOL_VERSION, "4.0"] if self.identity is not None else [PROTOCOL_VERSION])
+        return {"status": "ok", "node_id": self.config.node_id, "smcp": versions,
+                "version": __version__}
+
+    def _process_request(self, connection, request):
+        """Plain HTTP on the WebSocket port: ``/healthz`` answers, every other
+        path goes on to the WebSocket handshake."""
+        if request.path.split("?", 1)[0] in ("/healthz", "/health"):
+            response = connection.respond(200, json.dumps(self.health()) + "\n")
+            del response.headers["Content-Type"]  # assignment would add a second one
+            response.headers["Content-Type"] = "application/json"
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        return None
+
+    async def serve(self) -> None:
+        from websockets.asyncio.server import serve
+
+        async with serve(
             self._connection,
             self.config.host,
             self.config.port,
             max_size=self.config.max_message_bytes,
             ping_interval=20,
             ping_timeout=10,
+            process_request=self._process_request,
         ):
             logger.info(
-                "SMCP memory server %r listening on ws://%s:%d (%d api key(s))",
+                "SMCP memory server %r listening on ws://%s:%d (%d api key(s); GET /healthz)",
                 self.config.node_id,
                 self.config.host,
                 self.config.port,

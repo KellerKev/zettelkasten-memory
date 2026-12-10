@@ -98,7 +98,31 @@ ignores client-supplied namespace parameters.
 
 ## SMCP server trust model
 
-The SMCP adapter implements the SMCP v3 wire protocol: PBKDF2 (600k) + HKDF
+**SMCP 4.0** (with `ZETTEL_SMCP_IDENTITY_KEY`; `ZETTEL_SMCP_V4_ONLY` turns
+version 3 off) is the recommended setting for anything networked. It takes the
+shared secret out of the channel:
+
+- The server proves its Ed25519 key in every handshake; clients pin it
+  (`smcp_client` refuses to connect without a pin or a trust-on-first-use
+  file), so a proxy, tunnel or gateway in between cannot pose as the server or
+  read the API key, which travels only inside the session.
+- Each session derives its own AES-256-GCM keys, one per direction, from an
+  X25519 exchange (forward secrecy). Every message is bound to its id, type,
+  timestamp and sequence number. A replayed, reordered, reflected or altered
+  message ends the session.
+- A client may prove its own Ed25519 key. With `ZETTEL_SMCP_CLIENT_KEYS`, an
+  API key is accepted only from a session whose client proved the key
+  registered for it; with `ZETTEL_SMCP_REQUIRE_CLIENT_KEY`, every client must
+  prove one. A leaked API key alone is then useless.
+- The protocol is specified in the SMCP repo (`docs/SMCP_PROTOCOL.md` §10),
+  with test vectors that `tests/test_smcp4_vectors.py` recomputes from the
+  text with bare primitives.
+
+What 4.0 does not hide: message sizes and timing; and the server key file
+(`server.key`) is as sensitive as the store. Deployment, and which layer
+protects what: [docs/deployment.md](docs/deployment.md#what-protects-what).
+
+**SMCP 3**, for clients that do not speak 4.0 yet, implements the v3 wire protocol: PBKDF2 (600k) + HKDF
 key schedule from a shared secret, Fernet-encrypted payloads, HMAC-SHA256
 payload-bound signatures verified before decryption, handshake nonce echo,
 API-key auth issuing HS256 JWTs (algorithm pinned), an accept-side
@@ -125,8 +149,11 @@ message-freshness window, and per-connection replay rejection.
   individual client.
 - **No TLS termination in this server.** Bind to loopback or a
   cluster-internal address, or front it with a TLS proxy or an encrypted
-  tunnel. The SMCP envelope encrypts and authenticates every payload
-  end-to-end regardless of transport.
+  tunnel (`deploy/` has Caddy, SSH and rixi recipes). The SMCP envelope
+  encrypts and authenticates every payload end-to-end regardless of
+  transport. The one unauthenticated HTTP path is `GET /healthz`, which
+  reports status, node id, protocol versions and software version, nothing
+  about the memories.
 
 The stdio MCP server has *no authentication by design* — its trust boundary
 is the local process/user running it (the standard MCP model). Do not expose

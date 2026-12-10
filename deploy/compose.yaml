@@ -1,0 +1,62 @@
+# zettel memory server behind Caddy (TLS). From this directory:
+#   cp env.example .env && $EDITOR .env      # keys, domain, TLS mode
+#   docker compose up -d --build
+#   docker compose exec zettel python -m zettelkasten_memory.adapters.smcp_client pubkey /data/server.key
+# The server key printed last is what every agent pins (ZETTEL_SMCP_SERVER_KEY).
+# See docs/deployment.md.
+
+name: zettel
+
+services:
+  zettel:
+    build:
+      context: ..
+      args:
+        EXTRAS: ${ZETTEL_EXTRAS:-smcp}
+    image: zettel-memory:${ZETTEL_IMAGE_TAG:-local}
+    restart: unless-stopped
+    env_file: .env
+    # add e.g. --provider ollama --base-url http://ollama:11434 --rerank cross-encoder
+    command: ["--persist", "/data/memory.bin", "--encrypt", "--name", "${ZETTEL_NODE_ID:-zettel-memory}"]
+    volumes:
+      - zettel-data:/data
+    expose:
+      - "8765"            # reachable from caddy only, never published
+    networks: [internal]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s  # SIGTERM saves access metadata before exit
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      zettel:
+        condition: service_healthy
+    ports:
+      - "${ZETTEL_HTTPS_PORT:-443}:443"
+      - "${ZETTEL_HTTP_PORT:-80}:80"      # ACME challenges and the redirect to https
+    environment:
+      ZETTEL_DOMAIN: ${ZETTEL_DOMAIN:-localhost}
+      ZETTEL_TLS: ${ZETTEL_TLS:-internal}
+      ZETTEL_ALLOW_FROM: ${ZETTEL_ALLOW_FROM:-0.0.0.0/0 ::/0}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data     # certificates; with ZETTEL_TLS=internal also the local CA
+      - caddy-config:/config
+    networks: [internal, edge]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  internal:
+    internal: true          # no route out: the server needs none unless a provider does
+  edge: {}
+
+volumes:
+  zettel-data:
+  caddy-data:
+  caddy-config:

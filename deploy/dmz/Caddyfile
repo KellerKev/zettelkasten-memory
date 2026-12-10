@@ -1,0 +1,12 @@
+# On the DMZ host: TLS for agents, forwarding to the reverse tunnel's end on
+# 127.0.0.1:8765 (zettel-ssh-tunnel.service on the zettel host keeps it up).
+memory.example.org {
+	tls you@example.org      # or: tls internal / tls /etc/caddy/cert.pem /etc/caddy/key.pem
+
+	@outside not remote_ip 203.0.113.0/24 10.0.0.0/8   # who may connect
+	respond @outside 403
+
+	reverse_proxy 127.0.0.1:8765 {
+		flush_interval -1
+	}
+}

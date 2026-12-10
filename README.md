@@ -48,6 +48,7 @@ flowchart LR
 | **Backends** | TF-IDF (no API keys), embeddings, hybrid (the default with a provider), and FAISS for scale, all updated incrementally (one embedding per stored memory); optional reranking (local cross-encoder, Cohere, Jina, Voyage, llama.cpp); optional vector compression (about 7.7x smaller than float32, measured) |
 | **Embedding providers** | Ollama and sentence-transformers locally; OpenAI, Snowflake Cortex, Cohere and Voyage AI as services |
 | **Integrations** | an MCP server for Claude Code, a multi-tenant SMCP server that accepts federated requests with delegation chains, CrewAI and LangGraph adapters |
+| **Central deployment** | one server for all your agents, also behind a firewall through a DMZ or jump host: Docker Compose with Caddy TLS, systemd, SSH and rixi tunnel recipes; SMCP 4.0 end to end (pinned server key, per-agent keys, no shared secret) with a Python, shell and MCP-bridge client; see [deployment](docs/deployment.md) |
 | **Memory management** | facts that change over time (superseding with history, `as_of` search, validity windows), importance decay and reinforcement, eviction, streaming persistence, consolidation and graph visualisation; erasure of what a person wrote or what mentions them (links and vectors included); several agents and processes sharing one store without losing writes |
 
 ## Quick start
@@ -68,13 +69,15 @@ for r in mem.search("what framework does the project use?"):
 ```
 
 Encryption, tokenization and the SMCP server are installed with the `secure` extra:
-`pip install zettelkasten-memory[secure]`.
+`pip install zettelkasten-memory[secure]`. To run one memory server for all your agents, see
+[Running a central memory server](docs/deployment.md): `cd deploy && docker compose up -d`.
 
 ## Documentation
 
 The [complete guide](docs/guide.md) covers installation options, backends, embedding providers,
 vector compression, the security features, the MCP and SMCP servers, the framework adapters,
-configuration and development.
+configuration and development. [deployment.md](docs/deployment.md) covers running a central
+server behind a firewall, and [benchmarks/](benchmarks/) the measurements.
 
 ## Contact and license
 

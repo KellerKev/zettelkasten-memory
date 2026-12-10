@@ -1,0 +1,83 @@
+{
+  "description": "SMCP 4.0 (docs/SMCP_PROTOCOL.md section 10). Keys are 32-byte seeds in hex; every value below follows from them. Ed25519 signatures are deterministic.",
+  "inputs": {
+    "server_identity_seed": "0101010101010101010101010101010101010101010101010101010101010101",
+    "client_identity_seed": "0202020202020202020202020202020202020202020202020202020202020202",
+    "client_eph_private": "0303030303030303030303030303030303030303030303030303030303030303",
+    "server_eph_private": "0404040404040404040404040404040404040404040404040404040404040404",
+    "client_id": "agent-1",
+    "node_id": "zettel-memory",
+    "client_nonce": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "server_nonce": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "versions": [
+      "4.0"
+    ]
+  },
+  "hello": {
+    "protocol_version": "4.0",
+    "versions": [
+      "4.0"
+    ],
+    "client_id": "agent-1",
+    "nonce": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "eph": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
+  },
+  "answer": {
+    "protocol_version": "4.0",
+    "node_id": "zettel-memory",
+    "server_key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "eph": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b",
+    "nonce": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "client_nonce": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "sig": "0dad4644ae57a0a635d03cfa713fed58a19a2331c8dc44f9ae09bcdd4bffbb9b3dc5d11d3ae3418abfb9dba575e6f4a4eba3244567541ec6f8f9bb83c9862604"
+  },
+  "transcript": "smcp-4\nagent-1\n0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\n5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22\n4.0\nzettel-memory\n0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\nac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\n8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "session_id": "56aa26dd096ddfe2c1e0844f6b230039",
+  "key_c2s": "742c0376b0d9ee6e2ab254c062cd188b84411ef9e2d8a577cab9b517ee3c8e9c",
+  "key_s2c": "74fe028dd9df8e6b21041f77b7e5bc34ce739082afcd978c9ee58abfb74fe3e4",
+  "client_proof": {
+    "client_key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    "client_sig": "8f5864dbad045bcca2d82ba29657536f64c8eb55560fc86b5325bc8d374c9398136666aaab7c211b219ce9ddd60f4f2bc93a3a70b1083e20912439c5c8131205"
+  },
+  "message_c2s": {
+    "plaintext_payload": {
+      "api_key": "example-api-key",
+      "client_id": "agent-1",
+      "client_key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "client_sig": "8f5864dbad045bcca2d82ba29657536f64c8eb55560fc86b5325bc8d374c9398136666aaab7c211b219ce9ddd60f4f2bc93a3a70b1083e20912439c5c8131205"
+    },
+    "aad": "smcp-4 c2s\n56aa26dd096ddfe2c1e0844f6b230039\nmsg-0001\nauth\n1700000000\n0",
+    "gcm_nonce": "000102030405060708090a0b",
+    "envelope": {
+      "id": "msg-0001",
+      "type": "auth",
+      "timestamp": 1700000000.0,
+      "seq": 0,
+      "payload": {
+        "ct": "AAECAwQFBgcICQoLWe30IOAKKi1xl+ku+u1U4ynR7RKYPAgs2ye9wq403FPzBLyB5iIMu6uBP+0TJ80F6O+UNDZk37DuFJYUNjkLvyrduLXHfkfMy8SLIGfj6Qmtg9/jKdZt4c8yKrJT4EU86wvG4aS+f8kzNeSwLCZzEZHJy9OF0xC3Ow1N+AwMltcidEKgW5CJ2HjoXpDNvQlKs5ahtuhukUfSe81pm27Mj33FvpOm9g/cmfToMJBsBwul/qIE9+k6R2J6I83TS+mWxbyF1b6L6yTDCGa3bupJreW/5Gr/kQTJhmngoirs87TjcMJ7q9iBVGoY+ldrH6/CfMRFD1lupSguT1ECMrbVI7Ic6j9ZK0r11r8hzEL9aj1Q/fpn5kMvGVcRDwv8VVBc5alO"
+      },
+      "encrypted": true,
+      "signature": null
+    }
+  },
+  "message_s2c": {
+    "plaintext_payload": {
+      "status": "success",
+      "token": "t",
+      "expires_in": 3600
+    },
+    "aad": "smcp-4 s2c\n56aa26dd096ddfe2c1e0844f6b230039\nmsg-0002\nauth\n1700000001\n0",
+    "gcm_nonce": "0c0d0e0f1011121314151617",
+    "envelope": {
+      "id": "msg-0002",
+      "type": "auth",
+      "timestamp": 1700000001.0,
+      "seq": 0,
+      "payload": {
+        "ct": "DA0ODxAREhMUFRYXQGNXEhkXfvukWpLCL430lCoH6yME/i+QqszKVrGIbW9757N/tQX2wMnMNIbmsqyDgPBkyvFu8Kp4Ubo52laknfZg"
+      },
+      "encrypted": true,
+      "signature": null
+    }
+  }
+}

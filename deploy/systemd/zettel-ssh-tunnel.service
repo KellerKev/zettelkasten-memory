@@ -1,0 +1,37 @@
+# On the zettel host: keep a reverse SSH tunnel to the DMZ (jump) host, so the
+# DMZ host reaches the server on its own 127.0.0.1:8765 and the zettel host
+# accepts no inbound connection at all.
+#   ssh-keygen -t ed25519 -N '' -f /etc/zettel/tunnel_ed25519
+#   ssh-keyscan dmz.example.org > /etc/zettel/known_hosts      # then verify the fingerprint
+#   on the DMZ host, see deploy/dmz/authorized_keys.example
+#   systemctl enable --now zettel-ssh-tunnel
+# Set DMZ_HOST (and DMZ_USER) in /etc/zettel/tunnel.env.
+
+[Unit]
+Description=Reverse SSH tunnel: zettel memory server -> DMZ host
+After=network-online.target zettel-smcp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DMZ_USER=zettel-tunnel AUTOSSH_GATETIME=0
+EnvironmentFile=/etc/zettel/tunnel.env
+ExecStart=/usr/bin/autossh -M 0 -N -T \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/zettel/known_hosts \
+    -o IdentitiesOnly=yes -i ${CREDENTIALS_DIRECTORY}/tunnel_key \
+    -R 127.0.0.1:8765:127.0.0.1:8765 \
+    ${DMZ_USER}@${DMZ_HOST}
+Restart=always
+RestartSec=10
+# the key stays root-only on disk; systemd hands this service a private copy
+LoadCredential=tunnel_key:/etc/zettel/tunnel_ed25519
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

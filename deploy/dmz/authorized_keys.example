@@ -1,0 +1,5 @@
+# On the DMZ host, in ~zettel-tunnel/.ssh/authorized_keys: the zettel host's
+# tunnel key may listen on exactly one port of the DMZ host's loopback
+# (OpenSSH 7.8+). `port-forwarding` would also allow forwarding *into* the DMZ,
+# so install sshd-zettel-tunnel.conf too: it allows remote forwards only.
+restrict,port-forwarding,permitlisten="127.0.0.1:8765",command="/bin/false" ssh-ed25519 AAAA...zettel-host-tunnel-key

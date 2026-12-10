@@ -11,10 +11,11 @@ The complete reference. A short introduction is in the [README](../README.md).
 - [Vector Compression](#vector-compression)
 - [Security](#security)
 - [Claude Code / MCP Server](#claude-code--mcp-server)
-- [SMCP Server (secure, multi-tenant)](#smcp-server-secure-multi-tenant)
+- [SMCP Server (secure, multi-tenant)](#smcp-server-secure-multi-tenant) — and [running a central server](deployment.md)
 - [CrewAI Adapter](#crewai-adapter)
 - [LangGraph Adapter](#langgraph-adapter)
 - [How search ranks](#how-search-ranks)
+- [How well it answers](#how-well-it-answers)
 - [How It Works](#how-it-works)
 - [Configuration](#configuration)
 - [Development](#development)
@@ -631,7 +632,15 @@ See [Several agents, one store](#several-agents-one-store).
 
 The stdio MCP server trusts the local process — fine for a personal Claude Code
 setup, wrong for anything networked. The **SMCP server** exposes the same tools
-over SMCP v3: a WebSocket channel where every payload is Fernet-encrypted and
+over the network. To run one server for all your agents, including behind a
+firewall through a DMZ or jump host, follow [deployment.md](deployment.md)
+(Docker Compose with TLS, systemd, SSH and rixi tunnels, adding agents).
+
+It speaks **SMCP 4.0** when it has an identity key (`ZETTEL_SMCP_IDENTITY_KEY`):
+each side has its own Ed25519 key, the client pins the server's, every session
+gets its own keys, and no secret is shared between participants (spec: the SMCP
+repo, `docs/SMCP_PROTOCOL.md` §10). It also speaks
+SMCP v3: a WebSocket channel where every payload is Fernet-encrypted and
 HMAC-signed (keys derived from a shared secret via PBKDF2-600k + HKDF), clients
 authenticate with an API key, and the server issues short-lived HS256 JWTs
 signed with a secret **independent of the channel key** (so no client can
@@ -685,8 +694,11 @@ shared channel secret.
 
 (`SMCP_*` and `SCP_*` prefixes are accepted as fallbacks.)
 
-The handshake negotiates the protocol version by MAJOR component — a future `3.x`
-interoperates with `3.0`, while an incompatible `2.x`/`4.x` peer is rejected.
+The handshake picks the protocol by the hello's MAJOR version: a `4.x` hello gets
+a 4.0 session when the server has an identity key; a `3.x` hello gets SMCP 3
+unless `ZETTEL_SMCP_V4_ONLY` is set; anything else is refused. `GET /healthz` on
+the same port answers `{"status": "ok", "node_id": ..., "smcp": [...]}` for load
+balancers and container health checks.
 
 ### A2A federation (receiver)
 
@@ -710,7 +722,28 @@ and any named `tool`), and acknowledges with that scope and the forwarding path.
 
 ### Consuming from an agent
 
-Any SMCP v3 client config needs three values — URL, `secret_key`, `api_key`:
+**SMCP 4.0** (`zettelkasten_memory.adapters.smcp_client`): from Python, the shell,
+or as a local MCP server for Claude Code and other MCP clients. It needs the URL,
+the API key, the server key to pin and, when the server binds API keys to client
+keys, the agent's key file:
+
+```bash
+python -m zettelkasten_memory.adapters.smcp_client keygen ~/.config/zettel/agent.key
+export ZETTEL_SMCP_URL=wss://memory.example.org ZETTEL_SMCP_API_KEY=... \
+       ZETTEL_SMCP_SERVER_KEY=<server public key> ZETTEL_SMCP_CLIENT_KEY_FILE=~/.config/zettel/agent.key
+python -m zettelkasten_memory.adapters.smcp_client call memory_search query="deploy window"
+claude mcp add zettel --env ZETTEL_SMCP_URL=... -- python -m zettelkasten_memory.adapters.smcp_client mcp
+```
+
+```python
+from zettelkasten_memory.adapters.smcp_client import SMCPClient
+async with SMCPClient(url, api_key, server_key=SERVER_KEY, identity="~/.config/zettel/agent.key") as mem:
+    await mem.call("memory_search", query="deploy window")
+```
+
+See [deployment.md](deployment.md#connect-an-agent) for every setting.
+
+**SMCP v3** clients need three values — URL, `secret_key`, `api_key`:
 
 ```
 /smcp add zettel ws://127.0.0.1:8765 secret_key=... api_key=alpha-key
@@ -727,7 +760,9 @@ rules: run the tunnel's `connect` side on the machine hosting this server with
 remote agent's SMCP client at its local tunnel port. The remote agent's workflow
 can then `memory_search` before each generation and fold the result into its
 prompt context — memory and context delivery for remote LLM workloads, with the
-gateway/tunnel seeing only ciphertext.
+gateway/tunnel seeing only ciphertext. With SMCP 4.0 and a pinned server key the
+tunnel cannot pose as the server either; [deployment.md](deployment.md#behind-a-firewall-through-a-dmz-host)
+has the tested SSH and rixi recipes.
 
 ### Zero-secret workspaces
 
@@ -1232,6 +1267,7 @@ Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
 - ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
+- ~~**Central deployment**~~ ✅ — Docker Compose with Caddy TLS, systemd units, `/healthz`, SSH jump-host and rixi-gateway DMZ recipes (tested), an SMCP 4.0 client (Python, shell, MCP bridge), the 4.0 spec with test vectors
 - ~~**Measured answers**~~ ✅ — end-to-end QA on LoCoMo and LongMemEval with a local reader, against a whole-conversation and a plain-files (grep + read) agent baseline; LongMemEval retrieval
 - ~~**Measured search quality**~~ ✅ — LoCoMo retrieval benchmark; hybrid fusion tuned (default with a provider), optional rerankers (cross-encoder, Cohere, Jina, Voyage, llama.cpp), spread-scaled importance/recency weights, adaptive capped linking, 20,000-memory default cap with measured costs
 - ~~**Facts that change, and provenance**~~ ✅ — `supersedes` chains with history and `as_of` search, validity windows, `possibly_outdated` on store; source, original text, trust level and authenticated writer on every memory, in context headers and as a filter

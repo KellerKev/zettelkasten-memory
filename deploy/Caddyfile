@@ -1,0 +1,29 @@
+# TLS in front of the zettel memory server. Settings from the environment:
+#   ZETTEL_DOMAIN      the name agents connect to (memory.example.org)
+#   ZETTEL_TLS         internal            Caddy's own CA (behind a firewall; agents
+#                                          trust /data/caddy/pki/authorities/local/root.crt)
+#                      you@example.org     a public certificate from Let's Encrypt
+#                                          (the name must resolve here and port 80 be reachable)
+#                      /certs/c.pem /certs/k.pem   your own certificate (mount /certs)
+#   ZETTEL_ALLOW_FROM  source ranges allowed in (default: everyone)
+#
+# SMCP 4.0 encrypts end to end, so TLS here protects the API key's use and the
+# metadata of the connection; it is not what agents trust (they pin the server key).
+
+{$ZETTEL_DOMAIN} {
+	tls {$ZETTEL_TLS}
+
+	@outside not remote_ip {$ZETTEL_ALLOW_FROM}
+	respond @outside 403
+
+	# /healthz and the WebSocket (SMCP) share the server's one port
+	reverse_proxy zettel:8765 {
+		# no idle limit on the WebSocket; the server pings every 20 s
+		flush_interval -1
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

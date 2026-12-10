@@ -1,0 +1,299 @@
+# Running a central memory server
+
+One zettel server can hold the memory of all your agents: on a machine in your
+network, or behind a firewall that accepts no inbound connections, reached
+through a DMZ or jump host. Agents connect over SMCP 4.0 from Python, from the
+shell, or as an MCP server in Claude Code or any other MCP client.
+
+- [How it fits together](#how-it-fits-together)
+- [Run it with Docker Compose](#run-it-with-docker-compose)
+- [Add an agent](#add-an-agent)
+- [Connect an agent](#connect-an-agent)
+- [Behind a firewall: through a DMZ host](#behind-a-firewall-through-a-dmz-host)
+- [Without containers: systemd](#without-containers-systemd)
+- [What protects what](#what-protects-what)
+- [Operating it](#operating-it)
+
+## How it fits together
+
+```
+ agents (Claude Code, wolfgang,           DMZ / jump host            zettel host (no inbound)
+ scripts, other machines)                 ───────────────            ────────────────────────
+   SMCP 4.0 client ── wss ──▶  Caddy (TLS) ─▶ 127.0.0.1:8765 ◀── ssh -R ── zettel SMCP server
+   or MCP bridge                 or a rixi gateway  ◀────── rixi-tunnel ──        :8765
+```
+
+Trust runs end to end, from each agent to the zettel server:
+
+- the server has an Ed25519 key, and every agent **pins** its public key, so a
+  proxy, tunnel or gateway in between sees only ciphertext and cannot pose as
+  the server;
+- every agent has an **API key**, bound to a namespace, and its own **client
+  key**; the server accepts that API key only from a session that proved that
+  client key, so a leaked API key alone opens nothing;
+- each session has its own keys (forward secrecy). The protocol is specified
+  in the SMCP spec, §10 ([`smcp` repo, `docs/SMCP_PROTOCOL.md`](https://github.com/KellerKev/smcp/blob/main/docs/SMCP_PROTOCOL.md)).
+
+TLS in front (Caddy) is still worth having: it keeps the connection metadata
+private and lets you use ordinary certificates and firewall rules.
+
+## Run it with Docker Compose
+
+`deploy/compose.yaml` runs the server on an internal network with Caddy in
+front for TLS.
+
+```bash
+cd deploy
+cp env.example .env       # then edit: domain, TLS mode, keys (see below)
+docker compose up -d --build
+docker compose ps         # zettel: healthy
+docker compose exec zettel python -m zettelkasten_memory.adapters.smcp_client pubkey /data/server.key
+```
+
+The key printed last is the **server key** every agent pins. It is made on
+first start and kept in the `zettel-data` volume with the store.
+
+`.env` holds:
+
+| setting | what to put there |
+|---|---|
+| `ZETTEL_DOMAIN` | the name agents connect to, e.g. `memory.internal.example` |
+| `ZETTEL_TLS` | `internal`: Caddy's own CA, for a network without public DNS. Agents trust its root certificate, `docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt .`<br>an email address: a Let's Encrypt certificate (the name must resolve to this host and port 80 be reachable)<br>`/certs/cert.pem /certs/key.pem`: your own certificate (mount `/certs` into the caddy service) |
+| `ZETTEL_ALLOW_FROM` | source ranges allowed to connect, e.g. `10.0.0.0/8 192.168.0.0/16` |
+| `ZETTEL_SMCP_V4_ONLY=1` | SMCP 4.0 only: no shared channel secret exists |
+| `ZETTEL_SMCP_JWT_SECRET` | `openssl rand -hex 32` |
+| `ZETTEL_SMCP_API_KEYS` | one `api-key=namespace` pair per agent |
+| `ZETTEL_SMCP_CLIENT_KEYS` + `ZETTEL_SMCP_REQUIRE_CLIENT_KEY=1` | one `api-key=client-public-key` pair per agent |
+| `ZETTEL_SMCP_PROTECTED_NAMESPACES` | namespaces several agents share, which only an admin key may delete from |
+| `ZETTEL_MEMORY_KEY` | `openssl rand -hex 32`: the store is encrypted with it. **Back it up**; without it the store cannot be read |
+
+To embed with a provider or rerank, add flags to `command:` in `compose.yaml`
+(`--provider ollama --base-url http://ollama:11434`, `--rerank cross-encoder`
+with `ZETTEL_EXTRAS=smcp,rerank-local`). The server's network has no route
+out, so a provider must run on that network too, or the `zettel` service must
+join the `edge` network as well.
+
+Check it from any machine that can reach it:
+
+```bash
+curl --cacert root.crt https://memory.internal.example/healthz
+# {"status": "ok", "node_id": "zettel-memory", "smcp": ["4.0"], "version": "..."}
+```
+
+`/healthz` says only that the server is up and which protocol versions it
+speaks, nothing about the memories.
+
+## Add an agent
+
+1. **On the agent's machine**, make its key (it never leaves that machine):
+
+   ```bash
+   python -m zettelkasten_memory.adapters.smcp_client keygen ~/.config/zettel/agent.key
+   # prints its public key, e.g. 168cfd85...e792
+   ```
+
+2. **On the server**, give it an API key bound to a namespace and register its
+   public key. In `.env`:
+
+   ```bash
+   # openssl rand -hex 24  -> the agent's API key
+   ZETTEL_SMCP_API_KEYS=...,3f9c...=team
+   ZETTEL_SMCP_CLIENT_KEYS=...,3f9c...=168cfd85...e792
+   ```
+
+   then `docker compose up -d` (the server restarts; connected agents
+   reconnect by themselves).
+
+3. **Give the agent** the URL, its API key, the server key to pin, and with
+   `ZETTEL_TLS=internal` the CA certificate.
+
+**Namespaces.** Each API key is bound to one namespace. For "all my agents'
+knowledge in one place", give every agent its own API key bound to the same
+shared namespace (`team` above) and protect it. Each memory records which key
+wrote it (`recorded_by`), and one agent can be cut off without touching the
+others. An agent that also needs a private namespace gets a second API key and
+a second connection.
+
+## Connect an agent
+
+Every client reads the same settings:
+
+| variable | value |
+|---|---|
+| `ZETTEL_SMCP_URL` | `wss://memory.internal.example` (or `ws://127.0.0.1:...` through a local tunnel end) |
+| `ZETTEL_SMCP_API_KEY` | the agent's API key (from the environment only, never a flag) |
+| `ZETTEL_SMCP_SERVER_KEY` | the server key to pin |
+| `ZETTEL_SMCP_CLIENT_KEY_FILE` | `~/.config/zettel/agent.key` |
+| `ZETTEL_SMCP_CA_FILE` | the CA certificate, with `ZETTEL_TLS=internal` |
+| `ZETTEL_SMCP_CLIENT_ID` | a name for logs, e.g. `laptop-claude` |
+
+Without a pinned key the client refuses to connect, unless it is given
+`ZETTEL_SMCP_KNOWN_KEYS=<file>`. Then it records the first key it sees and
+refuses a different one later, like SSH's `known_hosts`.
+
+**Shell:**
+
+```bash
+python -m zettelkasten_memory.adapters.smcp_client ping
+python -m zettelkasten_memory.adapters.smcp_client call memory_store content="the deploy window is Friday"
+python -m zettelkasten_memory.adapters.smcp_client call memory_search query="deploy window" limit=5
+```
+
+**Python:**
+
+```python
+from zettelkasten_memory.adapters.smcp_client import SMCPClient, connect_sync
+
+async with SMCPClient(url, api_key, server_key=SERVER_KEY,
+                      identity="~/.config/zettel/agent.key") as mem:
+    await mem.call("memory_store", content="the deploy window is Friday")
+    hits = await mem.call("memory_search", query="deploy window")
+
+with connect_sync(url, api_key, server_key=SERVER_KEY, identity=...) as mem:   # synchronous code
+    mem.call("memory_search", query="deploy window")
+```
+
+The client renews its session token before it expires, and re-opens a dropped
+connection before the next request. A request that was already sent is never
+repeated.
+
+**Claude Code, or any MCP client:** the bridge is a local stdio MCP server
+whose tools are the central server's tools.
+
+```bash
+claude mcp add zettel \
+  --env ZETTEL_SMCP_URL=wss://memory.internal.example \
+  --env ZETTEL_SMCP_SERVER_KEY=59ab65a9... \
+  --env ZETTEL_SMCP_CLIENT_KEY_FILE=~/.config/zettel/agent.key \
+  --env ZETTEL_SMCP_CA_FILE=~/.config/zettel/root.crt \
+  --env ZETTEL_SMCP_API_KEY=3f9c... \
+  -- python -m zettelkasten_memory.adapters.smcp_client mcp
+```
+
+The API key ends up in Claude Code's configuration file. With
+`ZETTEL_SMCP_REQUIRE_CLIENT_KEY=1` it is useless without the agent's key file,
+which stays readable by its owner only.
+
+**SMCP 3 clients** (malgra, rixi agents and others that do not speak 4.0 yet)
+can still connect when the server is not `V4_ONLY`; they need the shared
+`ZETTEL_SMCP_SECRET_KEY`, which every v3 participant holds.
+
+## Behind a firewall: through a DMZ host
+
+The zettel host dials out; nothing reaches it from outside. Agents connect to
+the DMZ host.
+
+### SSH jump host
+
+The simplest route: a reverse SSH tunnel from the zettel host to the DMZ host,
+and Caddy on the DMZ host for TLS.
+
+On the **DMZ host**:
+
+1. A user for the tunnel, which may do nothing but hold one listening port:
+   `useradd -m -s /usr/sbin/nologin zettel-tunnel`, its key in
+   `~zettel-tunnel/.ssh/authorized_keys` as in
+   [`deploy/dmz/authorized_keys.example`](../deploy/dmz/authorized_keys.example),
+   and [`deploy/dmz/sshd-zettel-tunnel.conf`](../deploy/dmz/sshd-zettel-tunnel.conf)
+   in `/etc/ssh/sshd_config.d/` (then `sshd -t && systemctl reload ssh`). The
+   sshd block matters: the key option that allows a listening port would
+   otherwise also let the key forward *into* the DMZ.
+2. Caddy as in [`deploy/dmz/Caddyfile`](../deploy/dmz/Caddyfile), forwarding
+   your domain to `127.0.0.1:8765`.
+
+On the **zettel host**:
+
+1. The server, bound to loopback (`deploy/systemd/zettel-smcp.service`, or
+   compose with the caddy service removed and `127.0.0.1:8765:8765` published).
+2. The tunnel, kept up by
+   [`deploy/systemd/zettel-ssh-tunnel.service`](../deploy/systemd/zettel-ssh-tunnel.service)
+   (autossh, `-R 127.0.0.1:8765:127.0.0.1:8765`, the DMZ host's key pinned in
+   `/etc/zettel/known_hosts`).
+
+Tested: with that configuration the DMZ host reaches the server through the
+tunnel. The tunnel key cannot open another listening port, run a command, or
+forward into the DMZ.
+
+### rixi gateway
+
+If you run a [rixi](https://github.com/KellerKev/rixi) gateway, it can be the
+DMZ relay. Its tunnel forwards raw TCP, and SMCP passes through it unchanged.
+
+```bash
+# DMZ host
+RIXI_GATEWAY_SECRET=... python -m gateway --ws-bind 0.0.0.0:7100
+
+# zettel host (deploy/systemd/zettel-rixi-tunnel.service)
+RIXI_TUNNEL_SECRET=... rixi-tunnel connect --to ws://dmz.example.org:7100 \
+    --target 127.0.0.1:8765 --node-id zettel-memory
+
+# each agent's machine: a local end of the route, then the client as usual
+RIXI_GATEWAY_SECRET=... python -m gateway.client --to ws://dmz.example.org:7100 \
+    --node-id laptop --route zettel-memory --bind 127.0.0.1:8765
+ZETTEL_SMCP_URL=ws://127.0.0.1:8765 python -m zettelkasten_memory.adapters.smcp_client ping
+```
+
+The gateway speaks plain WebSocket with its own AES-GCM framing; put a TLS
+proxy in front of port 7100 for `wss://`. Tested end to end with the
+unmodified rixi tunnel and gateway.
+
+**A caution.** In tunnel mode the gateway authenticates servers with its one
+shared secret, and a second registration under the same node id takes over the
+route. In a test, an impostor registered as `zettel-memory` and the route then
+led to it. A pinned client refused it before sending its API key ("the
+server's key is not the pinned one"), so nothing leaked, but anyone with the
+gateway secret can cut agents off. Keep the gateway secret as tight as the
+server itself, and prefer the SSH route where that matters.
+
+## Without containers: systemd
+
+[`deploy/systemd/zettel-smcp.service`](../deploy/systemd/zettel-smcp.service)
+runs the server under its own throw-away user (`DynamicUser`). Only its state
+directory (`/var/lib/zettel`, 0700) is writable, and the rest of the system is
+read-only to it. `systemd-analyze security` rates it 3.2 ("OK").
+
+```bash
+python3 -m venv /opt/zettel
+/opt/zettel/bin/pip install 'zettelkasten-memory[smcp] @ git+https://github.com/KellerKev/zettelkasten-memory'
+install -d -m 0700 /etc/zettel
+install -m 0600 deploy/env.example /etc/zettel/smcp.env    # edit; ZETTEL_SMCP_IDENTITY_KEY=/var/lib/zettel/server.key
+cp deploy/systemd/zettel-smcp.service /etc/systemd/system/
+systemctl enable --now zettel-smcp
+journalctl -u zettel-smcp | grep "server key"
+```
+
+It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
+
+## What protects what
+
+| layer | protects against | does not protect against |
+|---|---|---|
+| pinned server key (SMCP 4.0) | a proxy, tunnel or gateway posing as the server; a relay reading or changing messages | a stolen server key file (keep `/data/server.key` as secret as the store) |
+| client key bound to the API key | a leaked API key used from elsewhere | a compromised agent machine (its key file and API key together) |
+| API key → namespace | an agent reading or writing another namespace | agents that share a namespace seeing each other's memories (by design) |
+| protected namespace | an agent deleting what the team shares | an agent storing nonsense there (`recorded_by` says who) |
+| encryption at rest | a copied volume or backup | someone with the memory key and the volume |
+| TLS (Caddy) | connection metadata on the wire; scanners on the open port | nothing more: trust comes from the pinned key |
+| `ZETTEL_ALLOW_FROM` / firewall | unknown networks reaching the port | anyone inside an allowed range |
+
+## Operating it
+
+- **Health:** `GET /healthz` on the server port, which the container health
+  check and Caddy both use.
+- **Logs:** `docker compose logs -f zettel`, or `journalctl -u zettel-smcp`.
+  Connections are logged with the peer address, and refused handshakes,
+  refused messages and failed authentications are logged too.
+- **Backups:** the `zettel-data` volume (`memory.bin`, encrypted, and
+  `server.key`) plus `ZETTEL_MEMORY_KEY`, stored apart from each other.
+  Restoring the server key keeps every agent's pin valid; losing it means a
+  new key and re-pinning every agent.
+- **Revoking an agent:** remove its API key from `ZETTEL_SMCP_API_KEYS` and
+  `ZETTEL_SMCP_CLIENT_KEYS`, then restart.
+- **Rotating an agent's key:** list both client keys for its API key
+  (`key=old,key=new`), switch the agent to the new key file, then remove the
+  old entry.
+- **Restarts:** SIGTERM saves what reads changed, then exits. Agents reconnect
+  on their next request.
+- **Limits:** one server process with one store file, so there is no
+  high-availability pair. The store is designed for tens of thousands of
+  memories per namespace (see [Store size](guide.md#store-size-max_zettels-default-20000)).

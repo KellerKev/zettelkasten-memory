@@ -1,0 +1,51 @@
+# zettel memory server without containers.
+#   python3 -m venv /opt/zettel && /opt/zettel/bin/pip install 'zettelkasten-memory[smcp] @ git+https://github.com/KellerKev/zettelkasten-memory'
+#   install -m 0600 -o root env.example /etc/zettel/smcp.env    # then edit; set ZETTEL_SMCP_IDENTITY_KEY=/var/lib/zettel/server.key
+#   cp zettel-smcp.service /etc/systemd/system/ && systemctl enable --now zettel-smcp
+#   journalctl -u zettel-smcp | grep "server key"                # the key agents pin
+# Binds to loopback: a TLS proxy (Caddy) or a tunnel to a DMZ host carries it further.
+
+[Unit]
+Description=zettel memory server (SMCP)
+Documentation=https://github.com/KellerKev/zettelkasten-memory/blob/main/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/zettel/smcp.env
+Environment=ZETTEL_SMCP_HOST=127.0.0.1 ZETTEL_SMCP_PORT=8765
+ExecStart=/opt/zettel/bin/python -m zettelkasten_memory.adapters.smcp_server --persist /var/lib/zettel/memory.bin --encrypt
+Restart=on-failure
+RestartSec=5
+# SIGTERM: the server saves what reads changed, then exits
+TimeoutStopSec=30
+
+# its own unprivileged user, its own state directory (0700), nothing else writable
+DynamicUser=yes
+StateDirectory=zettel
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/zettel
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
