@@ -174,9 +174,12 @@ The API key ends up in Claude Code's configuration file. With
 `ZETTEL_SMCP_REQUIRE_CLIENT_KEY=1` it is useless without the agent's key file,
 which stays readable by its owner only.
 
-**SMCP 3 clients** (malgra, rixi agents and others that do not speak 4.0 yet)
-can still connect when the server is not `V4_ONLY`; they need the shared
-`ZETTEL_SMCP_SECRET_KEY`, which every v3 participant holds.
+**Other SMCP 4.0 peers** connect the same way: current malgra and rixi agent
+releases speak 4.0. Register the peer's identity key in
+`ZETTEL_SMCP_CLIENT_KEYS` for its API key, and pin the server key on its side.
+Clients that speak only SMCP 3 can still connect when the server is not
+`V4_ONLY`. They need the shared `ZETTEL_SMCP_SECRET_KEY`, which every v3
+participant holds.
 
 ## Behind a firewall: through a DMZ host
 
@@ -218,14 +221,18 @@ forward into the DMZ.
 
 If you run a [rixi](https://github.com/KellerKev/rixi) gateway, it can be the
 DMZ relay. Its tunnel forwards raw TCP, and SMCP passes through it unchanged.
+Use rixi 0.17.8 or later with node tokens, so that only the zettel host can
+register as `zettel-memory`.
 
 ```bash
-# DMZ host
-RIXI_GATEWAY_SECRET=... python -m gateway --ws-bind 0.0.0.0:7100
+# DMZ host: the gateway, refusing nodes that cannot prove their token
+export RIXI_GATEWAY_SECRET=... RIXI_GATEWAY_NODE_SECRET=...
+python -m gateway --ws-bind 0.0.0.0:7100 --require-node-tokens
+python -m gateway --print-node-token zettel-memory      # -> the zettel host's token
 
 # zettel host (deploy/systemd/zettel-rixi-tunnel.service)
-RIXI_TUNNEL_SECRET=... rixi-tunnel connect --to ws://dmz.example.org:7100 \
-    --target 127.0.0.1:8765 --node-id zettel-memory
+RIXI_TUNNEL_SECRET=... RIXI_NODE_TOKEN=<token> rixi-tunnel connect \
+    --to ws://dmz.example.org:7100 --target 127.0.0.1:8765 --node-id zettel-memory
 
 # each agent's machine: a local end of the route, then the client as usual
 RIXI_GATEWAY_SECRET=... python -m gateway.client --to ws://dmz.example.org:7100 \
@@ -234,16 +241,18 @@ ZETTEL_SMCP_URL=ws://127.0.0.1:8765 python -m zettelkasten_memory.adapters.smcp_
 ```
 
 The gateway speaks plain WebSocket with its own AES-GCM framing; put a TLS
-proxy in front of port 7100 for `wss://`. Tested end to end with the
-unmodified rixi tunnel and gateway.
+proxy in front of port 7100 for `wss://`.
 
-**A caution.** In tunnel mode the gateway authenticates servers with its one
-shared secret, and a second registration under the same node id takes over the
-route. In a test, an impostor registered as `zettel-memory` and the route then
-led to it. A pinned client refused it before sending its API key ("the
-server's key is not the pinned one"), so nothing leaked, but anyone with the
-gateway secret can cut agents off. Keep the gateway secret as tight as the
-server itself, and prefer the SSH route where that matters.
+Tested end to end with rixi 0.17.8: a tunnel without the node token is refused
+("node did not prove its registration token"), the one with it registers, and
+an agent routed through the gateway stores and searches memories.
+
+Older gateways (before node tokens) let a second registration under the same
+name take over the route. Tested against one: an impostor registered as
+`zettel-memory` and the route led to it. The pinned client refused it before
+sending its API key ("the server's key is not the pinned one"), so nothing
+leaked, but agents were cut off until the impostor left. Pinning protects the
+data either way; node tokens protect the route.
 
 ## Without containers: systemd
 

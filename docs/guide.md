@@ -1267,7 +1267,7 @@ Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
 - ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
-- ~~**Central deployment**~~ ✅ — Docker Compose with Caddy TLS, systemd units, `/healthz`, SSH jump-host and rixi-gateway DMZ recipes (tested), an SMCP 4.0 client (Python, shell, MCP bridge), the 4.0 spec with test vectors
+- ~~**Central deployment**~~ ✅ — Docker Compose with Caddy TLS, systemd units, `/healthz`, SSH jump-host and rixi-gateway DMZ recipes (tested), an SMCP 4.0 client (Python, shell, MCP bridge), checked against the published 4.0 test vectors
 - ~~**Measured answers**~~ ✅ — end-to-end QA on LoCoMo and LongMemEval with a local reader, against a whole-conversation and a plain-files (grep + read) agent baseline; LongMemEval retrieval
 - ~~**Measured search quality**~~ ✅ — LoCoMo retrieval benchmark; hybrid fusion tuned (default with a provider), optional rerankers (cross-encoder, Cohere, Jina, Voyage, llama.cpp), spread-scaled importance/recency weights, adaptive capped linking, 20,000-memory default cap with measured costs
 - ~~**Facts that change, and provenance**~~ ✅ — `supersedes` chains with history and `as_of` search, validity windows, `possibly_outdated` on store; source, original text, trust level and authenticated writer on every memory, in context headers and as a filter
