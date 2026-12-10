@@ -821,8 +821,9 @@ parameters, CPU) adds about 14 ms per search at depth 30. On the held-out half,
 depth 10 only reorders the first stage's top 10 (MRR 0.599, recall@10 unchanged
 at 0.682), depth 20 reaches 0.723, depth 30 0.741 and depth 50 0.746.
 
-These are retrieval numbers on one benchmark of chat turns with one embedding
-model; end-to-end answer accuracy and other benchmarks are separate work.
+These are retrieval numbers on chat turns with one embedding model. On
+LongMemEval the same defaults hold (hybrid + rerank: recall@10 0.889); what
+an LLM then answers is in [How well it answers](#how-well-it-answers).
 
 ### Hybrid fusion
 
@@ -948,6 +949,145 @@ Servers: `--rerank cross-encoder|cohere|jina|voyage|llamacpp`,
 falls back to the first-stage order (logged), so search keeps working. Only
 the local cross-encoder was measured here; the API rerankers share one
 request format and are tested against a local stand-in server.
+
+---
+
+## How well it answers
+
+Retrieval scores say whether the right memories come back. What matters is
+whether an agent then answers correctly, and what that costs in context.
+`benchmarks/qa.py` gives every method the same reader model and the same
+questions. The reader is a local `qwen4:35b-a3b` (Ollama, thinking off).
+Answers are graded by an LLM judge (correct or wrong against the gold answer)
+and by LoCoMo's token F1. The raw results, with every response and verdict,
+are in `benchmarks/results/locomo-qa.json` and `longmemeval-qa.json`.
+
+The methods:
+
+- **zettel search**: one search; the top 10 memories go into the prompt.
+- **zettel agent**: the model gets `memory_search` as a tool and calls it as
+  often as it likes (at most 8 rounds), as an agent using the MCP server does.
+- **zettel agent, preloaded**: the same, with one search's top 10 already in
+  its first message, which is what a memory hook injecting context does.
+- **files agent**: the conversation as plain text files, one per session,
+  with `grep` and `read_file` tools and no vectors. This is the setup behind
+  Letta's finding that a filesystem agent matches dedicated memory systems
+  on LoCoMo (minus its semantic file search).
+- **whole conversation**: everything in the prompt.
+
+### LoCoMo: 500 questions (50 per conversation)
+
+| Method | Correct | F1 | Context tokens per answer | LLM calls |
+|---|---|---|---|---|
+| zettel search, TF-IDF | 48.4% | 0.37 | 655 | 1 |
+| zettel search, hybrid | 64.0% | 0.47 | 686 | 1 |
+| zettel search, hybrid + rerank | 66.8% | 0.48 | 718 | 1 |
+| zettel agent (hybrid + rerank) | 76.6% | 0.40 | 3,067 | 2.5 |
+| **zettel agent, preloaded** | **77.0%** | 0.41 | **2,684** | 1.7 |
+| files agent (grep + read) | 80.6% | 0.44 | 19,515 | 3.8 |
+| whole conversation | 80.2% | 0.51 | 31,331 | 1 |
+
+By question type (correct):
+
+| Method | single-hop (264) | multi-hop (93) | temporal (118) | open-domain (25) |
+|---|---|---|---|---|
+| zettel search, hybrid + rerank | 73.9% | 38.7% | 78.0% | 44.0% |
+| zettel agent | 84.1% | 50.5% | 85.6% | 52.0% |
+| zettel agent, preloaded | 83.7% | 54.8% | 83.9% | 56.0% |
+| files agent | **90.1%** | **58.1%** | 83.0% | 52.0% |
+| whole conversation | 89.8% | 50.5% | **87.3%** | **56.0%** |
+
+The local server kept each conversation's prefix cached between questions,
+so the whole conversation took about 1 s per question after the first
+(17 s). The files agent took 6.5 s, the preloaded zettel agent 1.7 s and a
+single search 0.7 s, on an M4 Max.
+
+### LongMemEval: retrieval (470 questions)
+
+Each question has its own history of about 48 sessions (about 115k tokens).
+The 30 abstention questions are skipped because there is nothing to find.
+
+| Setup | recall@10 | answer session in top 10 | MRR | ms per search |
+|---|---|---|---|---|
+| TF-IDF | 0.770 | 0.899 | 0.550 | 1.8 |
+| Embeddings | 0.807 | 0.927 | 0.591 | 0.7 |
+| Hybrid | 0.856 | 0.948 | 0.609 | 2.4 |
+| **Hybrid + rerank** | **0.889** | **0.965** | **0.737** | 69* |
+
+\* the reranker shared the GPU with a running LLM benchmark, and these
+memories are long; on LoCoMo it adds about 14 ms.
+
+The defaults tuned on LoCoMo carry over. Reranking helps most where the
+question is indirect: multi-session recall@10 goes from 0.754 to 0.850 and
+temporal from 0.789 to 0.839. It costs a little on long assistant replies
+(single-session-assistant 0.982 to 0.946), because the cross-encoder reads
+only a memory's first 512 tokens.
+
+### LongMemEval: answers (200 questions)
+
+There is no whole-conversation row: at about 115k tokens per question it
+would cost about 80 s of prompt processing per question on this machine, and
+the 115k-token prompt itself on an API.
+
+| Method | Correct | F1 | Context tokens per answer | LLM calls |
+|---|---|---|---|---|
+| zettel search, TF-IDF | 69.5% | 0.38 | 2,553 | 1 |
+| zettel search, hybrid | 75.0% | 0.41 | 2,474 | 1 |
+| zettel search, hybrid + rerank | 81.0% | 0.41 | 2,888 | 1 |
+| zettel agent (hybrid + rerank) | 79.5% | 0.42 | 6,098 | 2.1 |
+| **zettel agent, preloaded** | **81.0%** | 0.46 | **4,439** | 1.2 |
+| files agent (grep + read) | 83.0% | 0.49 | 22,208 | 3.1 |
+
+| Method | knowledge update (39) | multi-session (41) | preference (14) | temporal (57) | single-session (49) |
+|---|---|---|---|---|---|
+| zettel search, hybrid + rerank | **92.3%** | 70.7% | **50.0%** | 71.9% | 100% |
+| zettel agent | 82.1% | 75.6% | 14.3% | **84.2%** | 93.9% |
+| zettel agent, preloaded | 87.2% | 73.2% | 42.9% | 75.4% | 100% |
+| files agent | 82.1% | **80.5%** | 35.7% | **84.2%** | 98.0% |
+
+(Single-session joins the user and assistant types: 27 and 22 questions.)
+
+### What the numbers say
+
+- **When the history fits in the context window, reading everything is the
+  most accurate.** LoCoMo's conversations are 19-37k tokens. Reading them
+  whole, or grepping through them, beats the best zettel setup by 3-4
+  points. This confirms Letta's result with a local model.
+- **Memory gets close for a fraction of the context.** The preloaded zettel
+  agent is 3.6 points behind the files agent on LoCoMo and 2 points behind on
+  LongMemEval, with a seventh and a fifth of its context. A single search keeps
+  83% of the whole-conversation accuracy on LoCoMo with 2% of the tokens.
+- **Preload, and give the tool too.** An agent that may search decides
+  for itself whether to. On LoCoMo searching repeatedly is worth 10 points
+  over one search. On LongMemEval the agent often skipped the search for
+  preference questions ("can you recommend...") and answered generically
+  (14% correct, against 50% with the memories in front of it). With the
+  top 10 preloaded and the tool available, the agent is the best or tied
+  best zettel setup on both benchmarks. That is what a context-injecting
+  hook plus the MCP `memory_search` tool gives an agent.
+- **Grep's strength is reading around a hit.** The files agent leads on
+  multi-hop and multi-session questions, which need several turns
+  together. Memory search leads on knowledge updates (the latest of several
+  versions of a fact), where relevance ranking finds the right version and
+  grep finds all of them.
+
+Memory pays off when the history no longer fits a context window, when
+every question pays for its context (an API without prompt caching), and for
+what plain files don't give: isolation between tenants, encryption, personal
+data kept out of the index, and facts that supersede each other.
+
+### How far to trust these numbers
+
+- **One reader model, which is also the judge.** The judge sees only the
+  question, the gold answer and the response, never the method. A hand
+  check of 40 random verdicts agreed with 36; the other four were borderline
+  ("smart watch" for "fitness tracker", approximate dates) and split both
+  ways. Token F1 is reported alongside.
+- **Samples.** 500 of LoCoMo's 1,540 questions and 200 of LongMemEval's 470,
+  fixed by a seed, with the same questions for every method.
+- **No histories beyond the context window.** LongMemEval-M (about 1.5M tokens
+  per question), where memory is the only option, was not run.
+- **Recency is unmeasured.** Every benchmark memory is equally old.
 
 ---
 
@@ -1092,6 +1232,7 @@ Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
 - ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
+- ~~**Measured answers**~~ ✅ — end-to-end QA on LoCoMo and LongMemEval with a local reader, against a whole-conversation and a plain-files (grep + read) agent baseline; LongMemEval retrieval
 - ~~**Measured search quality**~~ ✅ — LoCoMo retrieval benchmark; hybrid fusion tuned (default with a provider), optional rerankers (cross-encoder, Cohere, Jina, Voyage, llama.cpp), spread-scaled importance/recency weights, adaptive capped linking, 20,000-memory default cap with measured costs
 - ~~**Facts that change, and provenance**~~ ✅ — `supersedes` chains with history and `as_of` search, validity windows, `possibly_outdated` on store; source, original text, trust level and authenticated writer on every memory, in context headers and as a filter
 - ~~**Erasure and concurrent writers**~~ ✅ — deletes drop vectors and journal copies at once, `delete_where`/`memory_erase` by author or mention; cross-process store lock with re-read-on-change transactions; incremental embedding

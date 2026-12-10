@@ -17,6 +17,14 @@ Datasets
 
       curl -LO https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json
 
+- ``longmemeval``: LongMemEval (Wu et al., 2025), cleaned ``_s`` split, 500
+  questions, each with its own haystack of about 48 user/assistant sessions.
+  Each question is its own store; evidence is the turns flagged
+  ``has_answer``, and ``session_recall@k`` scores the answer sessions. The 30
+  abstention questions are skipped: 470 remain. Get it with::
+
+      curl -LO https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+
 Usage
 -----
 ::
@@ -52,6 +60,7 @@ from zettelkasten_memory.backends import (  # noqa: E402
     TfidfBackend,
 )
 
+# LoCoMo's numeric categories; LongMemEval's question types are names already
 CATEGORY_NAMES = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-hop"}
 
 
@@ -64,7 +73,13 @@ CATEGORY_NAMES = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-ho
 class Conversation:
     id: str
     memories: list[tuple[str, str]]  # (key, text)
-    queries: list[tuple[str, list[str], int]]  # (question, evidence keys, category)
+    queries: list[tuple[str, list[str], Any]]  # (question, evidence keys, category)
+    answers: list[str] = field(default_factory=list)  # gold answer per query
+    # session of each memory key; with query_groups (the sessions holding
+    # each query's answer) evaluate also scores session-level recall
+    group_of: dict[str, str] = field(default_factory=dict)
+    query_groups: list[list[str]] = field(default_factory=list)
+    query_dates: list[str] = field(default_factory=list)  # "today" per query, if given
 
 
 def load_locomo(path: str | Path, limit: int | None = None) -> list[Conversation]:
@@ -83,15 +98,66 @@ def load_locomo(path: str | Path, limit: int | None = None) -> list[Conversation
                 memories.append((turn["dia_id"], text))
             n += 1
         keys = {k for k, _ in memories}
-        queries = []
+        queries, answers = [], []
         for qa in sample["qa"]:
             cat = qa.get("category")
             evidence = [e for e in qa.get("evidence", []) if e in keys]
             if cat == 5 or not evidence:
                 continue
             queries.append((qa["question"], evidence, cat))
-        out.append(Conversation(sample["sample_id"], memories, queries))
+            answers.append(str(qa.get("answer", "")))
+        group_of = {k: k.split(":")[0] for k in keys}
+        out.append(Conversation(sample["sample_id"], memories, queries, answers, group_of))
     return out
+
+
+def load_longmemeval(path: str | Path, limit: int | None = None) -> list[Conversation]:
+    """LongMemEval (Wu et al., 2025), the cleaned ``_s`` split: 500 questions,
+    each with its own haystack of about 48 chat sessions (about 490 turns).
+    Every question becomes one store. Evidence is the turns flagged
+    ``has_answer``; the sessions named in ``answer_session_ids`` give the
+    session-level score. The 30 abstention questions (``_abs``) have no
+    evidence and are skipped."""
+    data = json.loads(Path(path).read_text())
+    out: list[Conversation] = []
+    for item in data:
+        if item["question_id"].endswith("_abs"):
+            continue
+        memories: list[tuple[str, str]] = []
+        group_of: dict[str, str] = {}
+        evidence: list[str] = []
+        for sid, date, session in zip(
+            item["haystack_session_ids"], item["haystack_dates"], item["haystack_sessions"]
+        ):
+            for i, turn in enumerate(session):
+                key = f"{sid}:{i}"
+                text = f"[{date}] {turn['role']}: {turn['content']}"
+                # a handful of pasted documents exceed the default 64 KB limit
+                memories.append((key, text.encode()[:60000].decode(errors="ignore")))
+                group_of[key] = sid
+                if turn.get("has_answer"):
+                    evidence.append(key)
+        out.append(
+            Conversation(
+                item["question_id"],
+                memories,
+                [(item["question"], evidence, item["question_type"])],
+                [str(item["answer"])],
+                group_of,
+                [list(item["answer_session_ids"])],
+                [item["question_date"]],
+            )
+        )
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def load_dataset(path: str | Path) -> list[Conversation]:
+    """LoCoMo or LongMemEval, told apart by their shape."""
+    with open(path) as f:
+        head = f.read(4096)
+    return load_longmemeval(path) if '"question_id"' in head else load_locomo(path)
 
 
 # ------------------------------------------------------------------
@@ -104,7 +170,8 @@ class CachedEmbed:
 
     def __init__(self, embed_fn: Callable[[list[str]], Any], path: str | Path, model: str):
         self._fn = embed_fn
-        self._db = sqlite3.connect(str(path))
+        # several benchmark processes may share one cache: wait for the lock
+        self._db = sqlite3.connect(str(path), timeout=600)
         self._db.execute("CREATE TABLE IF NOT EXISTS v (k TEXT PRIMARY KEY, dim INT, b BLOB)")
         self._model = model
         self.calls = 0
@@ -133,7 +200,7 @@ class CachedEmbed:
                     found[k] = v
                     rows.append((k, int(v.shape[0]), v.tobytes()))
                 self._db.executemany("INSERT OR REPLACE INTO v VALUES (?,?,?)", rows)
-            self._db.commit()
+                self._db.commit()
         return np.vstack([found[k] for k in keys])
 
 
@@ -217,7 +284,7 @@ def evaluate(
                     if ev[j] in mem._zettels[ev[i]].connections:
                         pair_total[1] += 1
         t0 = time.perf_counter()
-        for question, evidence, cat in conv.queries:
+        for qi, (question, evidence, cat) in enumerate(conv.queries):
             results = mem.search(question, limit=depth, record_access=False, **cfg.search_kwargs)
             ranked = [key_of[r.zettel.id] for r in results]
             gold = set(evidence)
@@ -226,6 +293,11 @@ def evaluate(
                 top = set(ranked[:k])
                 row[f"recall@{k}"] = len(gold & top) / len(gold)
                 row[f"hit@{k}"] = 1.0 if gold & top else 0.0
+            if conv.query_groups:
+                sessions = set(conv.query_groups[qi])
+                for k in ks:
+                    found = {conv.group_of[key] for key in ranked[:k]}
+                    row[f"session_recall@{k}"] = len(sessions & found) / len(sessions)
             first = next((i for i, key in enumerate(ranked) if key in gold), None)
             row["mrr"] = 0.0 if first is None else 1.0 / (first + 1)
             rows.append(row)
@@ -242,7 +314,8 @@ def evaluate(
         "memories": n_mem,
         "overall": avg(rows),
         "by_category": {
-            CATEGORY_NAMES.get(c, str(c)): avg(rs) for c, rs in sorted(per_cat.items())
+            CATEGORY_NAMES.get(c, str(c)): avg(rs)
+            for c, rs in sorted(per_cat.items(), key=lambda kv: str(kv[0]))
         },
         "avg_links": round(statistics.fmean(links), 2) if links else 0,
         # how many evidence pairs (turns one question needs together) are linked
@@ -317,7 +390,9 @@ def print_table(
     metric_cols=("recall@5", "recall@10", "hit@10", "mrr"),
     header: bool = True,
 ):
-    head = f"{'config':28s} " + " ".join(f"{m:>9s}" for m in metric_cols)
+    if results and "session_recall@10" in results[0]["overall"]:
+        metric_cols = (*metric_cols, "session_recall@5", "session_recall@10")
+    head = f"{'config':28s} " + " ".join(f"{m.replace('session_', 's.'):>9s}" for m in metric_cols)
     head += f" {'links':>6s} {'ev.pairs':>8s} {'ms/add':>7s} {'ms/q':>6s}"
     if header:
         print(head)
@@ -334,13 +409,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--data", required=True, help="locomo10.json")
+    ap.add_argument("--data", required=True, help="locomo10.json or longmemeval_s_cleaned.json")
     ap.add_argument("--config", action="append", default=[], help="named config (repeatable)")
     ap.add_argument("--provider", default="ollama")
     ap.add_argument("--model", default=None)
     ap.add_argument("--cache", default="embeddings-cache.sqlite")
-    ap.add_argument("--start", type=int, default=0, help="skip the first N conversations")
-    ap.add_argument("--limit", type=int, default=None, help="use N conversations")
+    ap.add_argument(
+        "--start",
+        type=int,
+        default=0,
+        help="skip the first N conversations (LongMemEval: questions)",
+    )
+    ap.add_argument("--limit", type=int, default=None, help="use N conversations (questions)")
     ap.add_argument("--json", default=None, help="write results here")
     ap.add_argument(
         "--search-limit",
@@ -352,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rerank-model", default=None)
     args = ap.parse_args(argv)
 
-    convs = load_locomo(args.data)[args.start : (args.start + args.limit) if args.limit else None]
+    convs = load_dataset(args.data)[args.start : (args.start + args.limit) if args.limit else None]
     configs = builtin_configs()
     chosen = [
         configs[c] if c in configs else parse_config(c)

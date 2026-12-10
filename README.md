@@ -33,7 +33,10 @@ flowchart LR
 3. **Recall.** Search finds candidates by keywords and meaning together (hybrid), can rerank them
    with a cross-encoder, and lets importance and recency break near-ties. On the LoCoMo
    benchmark, 75% of the turns that answer a question are in the top 10 (hybrid + reranker);
-   every default is measured, see [How search ranks](docs/guide.md#how-search-ranks).
+   every default is measured, see [How search ranks](docs/guide.md#how-search-ranks). With a
+   local LLM reading the results, an agent using zettel answers 77% of LoCoMo questions and 81%
+   of LongMemEval's, 3.6 and 2 points behind an agent grepping the raw transcripts, with a
+   seventh and a fifth of the context; see [How well it answers](docs/guide.md#how-well-it-answers).
 4. **Isolate.** Each tenant's memories live in their own namespace at the storage level, which
    makes the library suitable for multi-tenant agent fleets.
 
