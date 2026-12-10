@@ -155,6 +155,38 @@ message-freshness window, and per-connection replay rejection.
   reports status, node id, protocol versions and software version, nothing
   about the memories.
 
+## Agent hub (`smcp_hub.py`, `ZETTEL_SMCP_HUB=1`)
+
+- **Identity.** An agent is the name the server gives its API key
+  (`ZETTEL_SMCP_AGENTS`), carried in the session token. No hub call takes a
+  sender, owner or assignee from the client. Only a delegate key, a trusted
+  front end, may say which of its agents a call is for (`as_agent`).
+- **Mail and tasks are readable only by their recipient and participants.**
+  A task id that is someone else's answers like one that does not exist.
+- **Memory grants.** A delegated task may lend the assignee memory tools on
+  the delegator's namespace: read tools and `memory_store`, never a delete,
+  and only while the task is open. A store made through a grant is recorded
+  as `<assignee> for <task> via <key>`. Down a delegation chain the grant, the
+  lifetime and the hop budget can only shrink, and the chain cannot loop.
+  Ending a task ends what was delegated from it.
+- **Policy** (`ZETTEL_SMCP_HUB_POLICY`) decides who may message or delegate to
+  whom. Without one, every agent of the server may contact every other, and
+  agent names are visible to all of them. A server with several tenants
+  should set a policy, and it logs a warning if it has none.
+- **Limits** on message size, inbox size and lifetime cap what one agent can
+  push onto another. A full inbox refuses mail; nothing is dropped.
+- **At rest.** The hub's state (messages, task inputs and results) is
+  encrypted with the memory key. The audit log holds metadata only (who, what,
+  to whom, sizes, statuses) and is hash-chained: `verify-audit` finds a
+  changed or removed line. It cannot detect the file being rewritten from that
+  line on by someone with write access, so ship it off the host if that
+  matters.
+- **Forwarded federation tasks run** (memory tools, hub tasks) only for a
+  client token verified against the configured issuer key. They run inside
+  the delegation chain's narrowed scope, in the namespace mapped to the
+  token's user, and never delete. The receiver no longer passes the sender's
+  own `delegation` metadata to the dispatch hook; only what it verified.
+
 The stdio MCP server has *no authentication by design* — its trust boundary
 is the local process/user running it (the standard MCP model). Do not expose
 it beyond that boundary; use the SMCP server for anything networked.

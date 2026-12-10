@@ -710,12 +710,18 @@ class FederationReceiver:
             authorize_task(context, task)
         metadata = request.get("forwarding_metadata", {})
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata.pop("delegation", None)          # only ever what this node verified
+        metadata.pop("delegation_context", None)
+        metadata["from_node"] = from_node          # the verified sender, not the sender's word
         if context is not None:
             metadata["delegation"] = context.summary()
             # To delegate a sub-task further: forward_request(..., context=metadata["delegation_context"])
             metadata["delegation_context"] = context
         if self._dispatch is not None:
-            return self._dispatch(task, client_user, metadata)
+            # the hook runs what it knows; NotImplemented: acknowledged as below
+            result = self._dispatch(task, client_user, metadata)
+            if result is not NotImplemented:
+                return result
 
         now2 = time.time() if now is None else now
         out = {

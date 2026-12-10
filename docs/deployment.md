@@ -99,6 +99,7 @@ speaks, nothing about the memories.
    # openssl rand -hex 24  -> the agent's API key
    ZETTEL_SMCP_API_KEYS=...,3f9c...=team
    ZETTEL_SMCP_CLIENT_KEYS=...,3f9c...=168cfd85...e792
+   ZETTEL_SMCP_AGENTS=...,3f9c...=laptop-claude      # its name, with the hub (below)
    ```
 
    then `docker compose up -d` (the server restarts; connected agents
@@ -180,6 +181,101 @@ releases speak 4.0. Register the peer's identity key in
 Clients that speak only SMCP 3 can still connect when the server is not
 `V4_ONLY`. They need the shared `ZETTEL_SMCP_SECRET_KEY`, which every v3
 participant holds.
+
+## Agents working together: the hub
+
+With `ZETTEL_SMCP_HUB=1` the server is also where its agents find each other,
+leave each other messages and hand each other work. The hub's tools appear next
+to the memory tools, over SMCP and through the MCP bridge, so Claude Code sees
+them too:
+
+| tool | what it does |
+|---|---|
+| `agent_register` | describe yourself: what you do, your skills |
+| `agent_list` | who you can reach: online now or when last seen, skills, whether you may message or delegate to them |
+| `agent_send` | a message into another agent's inbox (text or any JSON) |
+| `agent_inbox` | your unacknowledged mail, oldest first; `wait=20` holds the call until something arrives |
+| `agent_ack` | acknowledge mail you have handled |
+| `agent_delegate` | hand a task to another agent, optionally granting it memory tools on your memory |
+| `agent_task_update` | the assignee reports: `accepted`, `running`, `done` (with a result), `failed`, `rejected` |
+| `agent_task_status`, `agent_tasks` | follow a task (and what was delegated from it), list yours |
+| `agent_task_cancel` | cancel a task you delegated, and everything delegated from it |
+| `agent_audit` | the audit log (admin keys only) |
+
+**Names.** An agent's name is what the server says its key is, never what the
+agent claims. Name each key in `ZETTEL_SMCP_AGENTS` (`api_key=name`); a key
+without a name is known by its namespace, so agents sharing a namespace without
+names would share one inbox.
+
+```bash
+ZETTEL_SMCP_HUB=1
+ZETTEL_SMCP_AGENTS=3f9c...=laptop-claude,8a1e...=build-bot,c07d...=researcher
+```
+
+**A task that lends memory.** `grant` lets the assignee use memory tools on
+the delegator's namespace for as long as the task is open (pending, accepted
+or running). It can be any of the read tools and `memory_store`, never a
+delete. The assignee passes `task_id` with the memory call:
+
+```text
+laptop-claude: agent_delegate to=researcher task="what do we know about the payments outage?"
+               grant=["memory_search", "memory_store"]
+researcher:    agent_inbox wait=20                         -> the task, with its task_id
+researcher:    memory_search query="payments outage" task_id=task_...    (laptop-claude's memory)
+researcher:    memory_store content="root cause: ..." task_id=task_...   (recorded as "researcher for task_...")
+researcher:    agent_task_update task_id=task_... status=done result={...}
+laptop-claude: agent_inbox                                 -> the update with the result
+```
+
+Once the task is done, failed, cancelled or expired, the grant is gone.
+
+**Delegating further.** An assignee may pass part of its task on
+(`parent_task=<its task id>`). Each hop can only narrow, as in SMCP's
+delegation chains: the sub-task grants at most its parent's tools on the same
+memory, ends no later, has one hop less of the budget (`max_depth` on the first
+task, default 3, at most 8), and no agent appears twice. Everybody up the chain
+can follow the sub-tasks, and ending or cancelling a task cancels what was
+delegated from it.
+
+**Who may contact whom.** Without a policy every agent of the server may
+message and delegate to every other. The server logs a warning about that when
+it serves more than one namespace. `ZETTEL_SMCP_HUB_POLICY` takes JSON, or the
+path to a JSON file:
+
+```json
+{"groups": {"team": ["laptop-claude", "researcher"]},
+ "rules": [{"from": "@team", "to": "@team", "allow": ["message", "delegate"]},
+           {"from": "*", "to": "build-bot", "allow": ["message"]}]}
+```
+
+A pattern is a name, a glob (`build-*`) or `@group`. An agent may always answer
+whoever wrote to it, and `agent_list` shows only the agents a caller may reach.
+The server refuses to start with a policy it cannot read.
+
+**What is kept, and where.** Messages stay until acknowledged or expired
+(`ttl_seconds`, default 7 days, at most `ZETTEL_SMCP_HUB_MAX_TTL`). A full inbox
+(`ZETTEL_SMCP_HUB_INBOX_LIMIT`, default 1,000) refuses new mail rather than
+dropping old. Messages and results are at most `ZETTEL_SMCP_HUB_MAX_BYTES`
+(64 KiB). The hub's state goes to `memory.bin.hub` next to the store,
+encrypted with the memory key. Every hub event, refusals included, is appended
+to `memory.bin.hub.audit.jsonl`: who, what, to whom, sizes and statuses, never
+a message body. Each line carries the hash of the one before, so a removed or
+changed line shows:
+
+```bash
+docker compose exec zettel python -m zettelkasten_memory.adapters.smcp_hub \
+  verify-audit /data/memory.bin.hub.audit.jsonl          # "intact: 1,204 entries"
+```
+
+**Waiting for mail.** `agent_inbox wait=N` (at most 25 seconds) answers as
+soon as mail arrives. A client is one request at a time, so an agent that
+listens while it works opens a second connection for listening.
+
+**From another node.** A federated peer
+([guide](guide.md#a2a-federation-receiver)) can forward a task to one of the
+hub's agents (`{"type": "agent", "to": "researcher", "task": "..."}`) and ask
+how it is going (`{"type": "agent_status", "task_id": ...}`). The sender
+appears as `node:<node id>/<user>`, which policy rules can name.
 
 ## Behind a firewall: through a DMZ host
 
@@ -281,6 +377,10 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
 | client key bound to the API key | a leaked API key used from elsewhere | a compromised agent machine (its key file and API key together) |
 | API key → namespace | an agent reading or writing another namespace | agents that share a namespace seeing each other's memories (by design) |
 | protected namespace | an agent deleting what the team shares | an agent storing nonsense there (`recorded_by` says who) |
+| hub names from keys | an agent posing as another to send, read mail or take over a task | a compromised agent acting as itself |
+| hub policy | agents contacting agents they should not | spam between agents the policy allows (inbox and size limits cap it) |
+| task grants | an assignee keeping access after the task, widening it down a chain, or deleting | what an assignee does with what it read while the task was open |
+| hub audit chain | a line of the audit log quietly removed or changed | someone rewriting the whole file from that line on (copy it off the host to keep it) |
 | encryption at rest | a copied volume or backup | someone with the memory key and the volume |
 | TLS (Caddy) | connection metadata on the wire; scanners on the open port | nothing more: trust comes from the pinned key |
 | `ZETTEL_ALLOW_FROM` / firewall | unknown networks reaching the port | anyone inside an allowed range |
@@ -292,8 +392,9 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
 - **Logs:** `docker compose logs -f zettel`, or `journalctl -u zettel-smcp`.
   Connections are logged with the peer address, and refused handshakes,
   refused messages and failed authentications are logged too.
-- **Backups:** the `zettel-data` volume (`memory.bin`, encrypted, and
-  `server.key`) plus `ZETTEL_MEMORY_KEY`, stored apart from each other.
+- **Backups:** the `zettel-data` volume (`memory.bin` and, with the hub,
+  `memory.bin.hub`, both encrypted, the hub's audit log, and `server.key`)
+  plus `ZETTEL_MEMORY_KEY`, stored apart from each other.
   Restoring the server key keeps every agent's pin valid; losing it means a
   new key and re-pinning every agent.
 - **Revoking an agent:** remove its API key from `ZETTEL_SMCP_API_KEYS` and

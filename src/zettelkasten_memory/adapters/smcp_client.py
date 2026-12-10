@@ -259,13 +259,15 @@ class SMCPClient:
 
         return self._ws.state is State.OPEN
 
-    async def _request(self, msg_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _request(
+        self, msg_type: str, payload: dict[str, Any], extra_wait: float = 0.0
+    ) -> dict[str, Any]:
         assert self._session is not None and self._ws is not None
         payload = dict(payload)
         if self._session.send_seq == 0:
             payload.update(self._proof)  # the client key's proof rides on the first message
         await self._ws.send(json.dumps(self._session.wrap(msg_type, payload)))
-        raw = json.loads(await asyncio.wait_for(self._ws.recv(), self.timeout))
+        raw = json.loads(await asyncio.wait_for(self._ws.recv(), self.timeout + extra_wait))
         if not raw.get("encrypted"):  # refused before or outside the session; it closes
             await self.close()
             raise SMCPError(str((raw.get("payload") or {}).get("error") or raw))
@@ -292,16 +294,18 @@ class SMCPClient:
         elif not self._token or time.time() > self._token_expires - TOKEN_MARGIN:
             await self._auth()
 
-    async def _authed(self, msg_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _authed(
+        self, msg_type: str, payload: dict[str, Any], extra_wait: float = 0.0
+    ) -> dict[str, Any]:
         async with self._lock:
             await self._ready()
             try:
-                return await self._request(msg_type, {**payload, "token": self._token})
+                return await self._request(msg_type, {**payload, "token": self._token}, extra_wait)
             except SMCPError as exc:
                 if "Unauthorized" not in str(exc) or not self._open():
                     raise
             await self._auth()  # e.g. the server restarted with a new token secret
-            return await self._request(msg_type, {**payload, "token": self._token})
+            return await self._request(msg_type, {**payload, "token": self._token}, extra_wait)
 
     # -- requests ------------------------------------------------------------
 
@@ -311,8 +315,15 @@ class SMCPClient:
         return dict(reply.get("capabilities") or {})
 
     async def call_tool(self, tool_name: str, parameters: dict[str, Any] | None = None) -> Any:
+        parameters = dict(parameters or {})
+        extra = 0.0
+        if tool_name == "agent_inbox":  # the server may hold the reply until mail arrives
+            try:
+                extra = max(0.0, min(float(parameters.get("wait") or 0), 60.0))
+            except (TypeError, ValueError):
+                extra = 0.0
         reply = await self._authed(
-            "tool_invoke", {"tool_name": tool_name, "parameters": dict(parameters or {})}
+            "tool_invoke", {"tool_name": tool_name, "parameters": parameters}, extra
         )
         if reply.get("status") not in (None, "success"):
             raise SMCPError(str(reply))

@@ -26,7 +26,7 @@ from .providers import (
 )
 from .storelock import StoreConflictError, StoreLockedError
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 __all__ = [
     "CamouflageCodec",
     "CamouflageError",

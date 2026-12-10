@@ -58,6 +58,17 @@ All secrets come from environment variables (never CLI flags):
                              before a model sees it) and, when full, refuse new
                              stores rather than forget — nothing is dropped.
     ZETTEL_SMCP_DOCUMENT_CAP  most memories a document namespace keeps (0 = no cap)
+    ZETTEL_SMCP_HUB          the agent hub (smcp_hub): agent_* tools for presence,
+                             mailboxes and delegated tasks between the agents
+    ZETTEL_SMCP_AGENTS       api_key=agent_name pairs (a key without one is known
+                             by its namespace)
+    ZETTEL_SMCP_HUB_POLICY   who may message/delegate to whom: JSON or a JSON file
+                             (unset: everybody)
+    ZETTEL_SMCP_HUB_STATE / HUB_AUDIT  files (default <store>.hub, <hub>.audit.jsonl)
+    ZETTEL_SMCP_HUB_MAX_BYTES / HUB_INBOX_LIMIT / HUB_MAX_TTL  limits (64 KiB,
+                             1000 unread, 30 days)
+    ZETTEL_SMCP_FEDERATION_USERS  user=namespace pairs: where a forwarded memory
+                             task of that (verified) user runs
     ZETTEL_SMCP_HOST/PORT    bind address (default 127.0.0.1:8765)
     ZETTEL_SMCP_TOKEN_TTL    JWT lifetime seconds (default 3600)
     ZETTEL_SMCP_MAX_SKEW     accepted message-timestamp skew (default 300, 0=off)
@@ -117,6 +128,16 @@ def _deletes(tool_name: str, parameters: dict[str, Any]) -> bool:
     return tool_name in ("memory_prune", "memory_erase") and not bool(
         parameters.get("dry_run", True)
     )
+
+
+@dataclass
+class _MailWait:
+    """Returned instead of a reply when an inbox is empty and the caller asked to wait:
+    the connection waits for mail (or the time), then handles ``retry``."""
+
+    agent: str
+    timeout: float
+    retry: dict[str, Any]
 
 
 def _protocol_major(version: str) -> str:
@@ -187,6 +208,18 @@ class SMCPServerConfig:
     # API key alone is of no use.
     client_keys: dict[str, list[str]] = field(default_factory=dict)
     require_client_key: bool = False
+    # The agent hub (smcp_hub): registry, mailboxes, delegated tasks between the agents of
+    # this server. An agent's name is its key's entry in `agents`, else its namespace.
+    hub_enabled: bool = False
+    agents: dict[str, str] = field(default_factory=dict)  # api_key -> agent name
+    hub_policy: str = ""        # JSON, or a path to a JSON file; empty: everybody may contact everybody
+    hub_state: str = ""         # empty: <persist path>.hub (in memory without a store file)
+    hub_audit: str = ""         # empty: <hub state>.audit.jsonl (in memory without one)
+    hub_max_bytes: int = 65_536
+    hub_inbox_limit: int = 1_000
+    hub_max_ttl: float = 30 * 86_400.0
+    # Forwarded memory tasks run in the namespace mapped to the client token's user.
+    federation_users: dict[str, str] = field(default_factory=dict)  # user -> namespace
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "SMCPServerConfig":
@@ -289,6 +322,31 @@ class SMCPServerConfig:
                 with open(path.strip(), "r", encoding="utf-8") as fh:
                     fed_peer_keys[nid.strip()] = fh.read()
 
+        def pairs(name: str, what: str) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for pair in _env(name, env).split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                key, sep, value = pair.rpartition("=")
+                if not sep or not key.strip() or not _NAMESPACE_RE.fullmatch(value.strip()):
+                    raise SystemExit(f"ZETTEL_SMCP_{name} entries must be {what} pairs")
+                out[key.strip()] = value.strip()
+            return out
+
+        agents = pairs("AGENTS", "api_key=agent_name")
+        if set(agents) - set(api_keys):
+            raise SystemExit("ZETTEL_SMCP_AGENTS names a key that is not an API key")
+        hub_enabled = _env("HUB", env).lower() in ("1", "true", "yes")
+        hub_policy = _env("HUB_POLICY", env)
+        if hub_enabled:
+            from zettelkasten_memory.adapters.smcp_hub import HubPolicy
+
+            try:
+                HubPolicy.from_setting(hub_policy)   # refuse to start with a broken policy
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"ZETTEL_SMCP_HUB_POLICY: {exc}")
+
         return cls(
             host=_env("HOST", env, "127.0.0.1"),
             port=int(_env("PORT", env, "8765")),
@@ -317,6 +375,15 @@ class SMCPServerConfig:
             v4_only=v4_only,
             client_keys=client_keys,
             require_client_key=_env("REQUIRE_CLIENT_KEY", env).lower() in ("1", "true", "yes"),
+            hub_enabled=hub_enabled,
+            agents=agents,
+            hub_policy=hub_policy,
+            hub_state=_env("HUB_STATE", env),
+            hub_audit=_env("HUB_AUDIT", env),
+            hub_max_bytes=int(_env("HUB_MAX_BYTES", env, "65536")),
+            hub_inbox_limit=int(_env("HUB_INBOX_LIMIT", env, "1000")),
+            hub_max_ttl=float(_env("HUB_MAX_TTL", env, str(30 * 86_400))),
+            federation_users=pairs("FEDERATION_USERS", "user=namespace"),
         )
 
 
@@ -370,6 +437,65 @@ class ZettelSMCPServer:
         # Forwarding-proof nonces, shared by every connection's receiver: a proof used on one
         # connection is used up on all of them (kept until the proof expires).
         self._fed_nonces: dict[str, float] = {}
+        self.hub = self._build_hub() if config.hub_enabled else None
+        # inboxes waiting for mail: agent -> [(loop, future)]
+        self._mail_waiters: dict[str, list] = {}
+
+    def _build_hub(self):
+        from zettelkasten_memory.adapters.smcp_hub import AgentHub, AuditLog, HubPolicy
+
+        cfg = self.config
+        state = cfg.hub_state or (f"{self.persist_path}.hub" if self.persist_path else "")
+        audit = cfg.hub_audit or (f"{state}.audit.jsonl" if state else "")
+        known = {cfg.agents.get(key, ns) for key, ns in cfg.api_keys.items()}
+        hub = AgentHub(
+            HubPolicy.from_setting(cfg.hub_policy),
+            state_path=state or None,
+            encrypt=self.encrypt,
+            audit=AuditLog(audit or None),
+            known_agents=known,
+            max_bytes=cfg.hub_max_bytes,
+            inbox_limit=cfg.hub_inbox_limit,
+            max_ttl=cfg.hub_max_ttl,
+        )
+        hub.on_deliver = self._wake
+        if hub.policy.open and len(set(cfg.api_keys.values())) > 1:
+            logger.warning("agent hub without a policy: every agent of this server may message "
+                           "and delegate to every other (ZETTEL_SMCP_HUB_POLICY restricts it)")
+        return hub
+
+    def _agent_of(self, claims: dict[str, Any]) -> str:
+        """The authenticated agent of a call: its key's agent name, else its namespace."""
+        return str(claims.get("agt") or claims["ns"])
+
+    def _acting_agent(self, claims: dict[str, Any], parameters: dict[str, Any]) -> str:
+        """The agent a call is for: the authenticated one, or for a trusted front end (a delegate
+        key) the one it names in ``as_agent`` (removed from ``parameters`` either way)."""
+        named = parameters.pop("as_agent", None)
+        if named is None or not claims.get("dlg"):
+            return self._agent_of(claims)
+        if not isinstance(named, str) or not _NAMESPACE_RE.fullmatch(named):
+            raise ValueError("bad as_agent")
+        return named
+
+    def _wake(self, agent: str) -> None:
+        for loop, fut in self._mail_waiters.pop(agent, []):
+            loop.call_soon_threadsafe(lambda f=fut: f.done() or f.set_result(None))
+
+    async def _wait_for_mail(self, agent: str, timeout: float) -> None:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._mail_waiters.setdefault(agent, []).append((loop, fut))
+        try:
+            await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            waiters = self._mail_waiters.get(agent)
+            if waiters and (loop, fut) in waiters:
+                waiters.remove((loop, fut))
+                if not waiters:
+                    del self._mail_waiters[agent]
 
     def _new_fed_receiver(self):
         """Build fresh per-connection federation state (ECDH sessions scoped to one
@@ -385,10 +511,57 @@ class ZettelSMCPServer:
             strict_asymmetric=self.config.federation_strict,
             seen_nonces=self._fed_nonces,
             require_delegation_chain=self.config.federation_require_chain,
+            dispatch=self._fed_dispatch,
         )
         for nid, pem in self.config.federation_peer_keys.items():
             receiver.register_peer_public_key(nid, pem)
         return receiver
+
+    def _fed_dispatch(self, task: dict[str, Any], user: str | None, metadata: dict[str, Any]) -> Any:
+        """Run a verified forwarded task on this node.
+
+        ``memory``: ``{"type": "memory", "tool": "memory_search", "parameters": {...}}`` in the
+        namespace mapped to the token's user (FEDERATION_USERS; never a delete).
+        ``agent``: ``{"type": "agent", "to": "<agent>", "task": "...", "input": {...}}`` becomes a
+        hub task for that agent; ``agent_status`` (``task_id``) asks how it is going.
+        Only with a client token verified against the issuer key, inside the scope its delegation
+        chain grants (the receiver has checked ``task:<type>`` and the tool already). Any other task
+        type is acknowledged without running, as before."""
+        from zettelkasten_memory.adapters.smcp_hub import GRANTABLE
+
+        kind = task.get("type")
+        if kind not in ("memory", "agent", "agent_status"):
+            return NotImplemented
+        if user is None or "delegation" not in metadata:
+            raise PermissionError("this node runs forwarded tasks only for a client token it can "
+                                  "verify (ZETTEL_SMCP_FEDERATION_ISSUER_KEY)")
+        from_node = str(metadata.get("from_node") or "")
+        if kind == "memory":
+            tool = task.get("tool")
+            if tool not in GRANTABLE:
+                raise PermissionError(f"a forwarded memory task may use {sorted(GRANTABLE)}")
+            namespace = self.config.federation_users.get(user)
+            if namespace is None:
+                raise PermissionError(f"no namespace on this node for user {user!r}")
+            params = task.get("parameters") or {}
+            if not isinstance(params, dict):
+                raise ValueError("parameters must be an object")
+            params = {k: v for k, v in params.items() if k not in ("namespace", "author", "task_id")}
+            with _tools.session(self.memory, self.persist_path, self.encrypt):
+                result = self._dispatch(tool, params, namespace, None, f"{user} via node:{from_node}")
+            if self.hub is not None:
+                self.hub.audit.record("federated_memory", agent=f"node:{from_node}/{user}",
+                                      tool=tool, path=metadata["delegation"].get("path"))
+            return {"status": "success", "processed_by": self.config.node_id, "result": result}
+        if self.hub is None:
+            raise PermissionError("the agent hub is not enabled on this node")
+        sender = f"node:{from_node}/{user}"
+        if kind == "agent":
+            path = metadata["delegation"].get("path") or [from_node]
+            out = self.hub.external_delegate(sender, task, path)
+        else:
+            out = self.hub.external_status(sender, task.get("task_id"))
+        return {"status": "success", "processed_by": self.config.node_id, "result": out}
 
     # -- message handlers ------------------------------------------------
 
@@ -426,17 +599,19 @@ class ZettelSMCPServer:
             },
         )
 
-    def _handle_auth(self, message: dict[str, Any]) -> dict[str, Any]:
+    def _handle_auth(self, message: dict[str, Any], conn: dict | None = None) -> dict[str, Any]:
         import jwt
 
         api_key = str((message.get("payload") or {}).get("api_key", ""))
         namespace = None
         delegate = admin = False
+        agent = ""
         for configured, ns in self.config.api_keys.items():
             if _hmac.compare_digest(api_key, configured):
                 namespace = ns
                 admin = configured in self.config.admin_keys
                 delegate = admin or configured in self.config.delegate_keys
+                agent = self.config.agents.get(configured, ns)
                 break
         if namespace is None:
             logger.warning("auth failed for connection")
@@ -457,6 +632,7 @@ class ZettelSMCPServer:
                 "kid": "key:" + hashlib.sha256(api_key.encode()).hexdigest()[:12],
                 "dlg": delegate,
                 "adm": admin,
+                "agt": agent,
                 "permissions": ["tool_invoke", "discovery"],
                 "iat": now,
                 "exp": now + self.config.token_ttl,
@@ -464,6 +640,12 @@ class ZettelSMCPServer:
             self._jwt_secret,
             algorithm="HS256",
         )
+        if conn is not None and self.hub is not None and conn.get("agent") != agent:
+            # presence: this connection is now this agent's (re-auth on the same one counts once)
+            if conn.get("agent"):
+                self.hub.disconnected(conn["agent"])
+            conn["agent"] = agent
+            self.hub.connected(agent)
         return self._reply(
             "auth",
             {"status": "success", "token": token, "expires_in": self.config.token_ttl},
@@ -498,9 +680,60 @@ class ZettelSMCPServer:
             }
             for name, spec in _tools.TOOL_SPECS.items()
         }
+        if self.hub is not None:
+            from zettelkasten_memory.adapters.smcp_hub import GRANTABLE, HUB_TOOL_SPECS
+
+            for name in GRANTABLE:
+                capabilities[name]["parameters"] = {
+                    **capabilities[name]["parameters"],
+                    "task_id": {"type": "string", "description": (
+                        "a task delegated to you that grants this tool: the call then works on "
+                        "the delegator's memory")},
+                }
+            for name, spec in HUB_TOOL_SPECS.items():
+                capabilities[name] = {"name": name, "description": spec["description"],
+                                      "parameters": spec["parameters"], "auth_required": True}
         return self._reply("capability_discovery", {"capabilities": capabilities})
 
-    def _handle_tool_invoke(self, message: dict[str, Any], fed=None) -> dict[str, Any]:
+    def _hub_invoke(self, message: dict[str, Any], claims: dict[str, Any], tool_name: str,
+                    parameters: dict[str, Any], namespace: str, conn: dict | None) -> Any:
+        """An ``agent_*`` tool. The agent is the authenticated one; a trusted front end (a
+        delegate key) may say which of its agents a call is for (``as_agent``)."""
+        from zettelkasten_memory.adapters.smcp_hub import HUB_TOOL_SPECS, MAX_WAIT, HubError
+
+        if self.hub is None:
+            return self._error(message["id"], f"Tool '{tool_name}' not found (no agent hub on this node)")
+        if tool_name not in HUB_TOOL_SPECS:
+            return self._error(message["id"], f"Tool '{tool_name}' not found")
+        try:
+            agent = self._acting_agent(claims, parameters)
+        except ValueError as exc:
+            return self._error(message["id"], f"Tool execution failed: {exc}")
+        named_ns = parameters.pop("namespace", None)
+        if named_ns is not None and claims.get("dlg"):
+            # a front end's call is for the memory it names (what a delegated task may lend)
+            if not isinstance(named_ns, str) or not _NAMESPACE_RE.fullmatch(named_ns):
+                return self._error(message["id"], "Tool execution failed: bad namespace")
+            namespace = named_ns
+        try:
+            result = self.hub.call(agent, tool_name, parameters, namespace=namespace,
+                                   admin=bool(claims.get("adm")))
+        except (HubError, PermissionError, TypeError) as exc:
+            return self._error(message["id"], f"Tool execution failed: {exc}")
+        if tool_name == "agent_inbox" and not result["messages"] and conn is not None:
+            try:
+                wait = min(float(parameters.get("wait") or 0), MAX_WAIT)
+            except (TypeError, ValueError):
+                wait = 0.0
+            if wait > 0:
+                # nothing yet: the connection waits for mail, then asks once more without waiting
+                original = dict(message["payload"].get("parameters") or {})
+                retry = {**message, "payload": {**message["payload"],
+                                                "parameters": {**original, "wait": 0}}}
+                return _MailWait(agent, wait, retry)
+        return self._reply("tool_response", {"tool_name": tool_name, "result": result, "status": "success"})
+
+    def _handle_tool_invoke(self, message: dict[str, Any], fed=None, conn=None) -> dict[str, Any]:
         payload = message.get("payload") or {}
         claims = self._authorize(payload, "tool_invoke")
         if claims is None:
@@ -527,6 +760,18 @@ class ZettelSMCPServer:
             return self._reply("tool_response", {"tool_name": tool_name, "result": result, "status": "success"})
 
         parameters = dict(payload.get("parameters") or {})
+
+        if self.hub is not None:
+            self.hub.seen(self._agent_of(claims))
+        if isinstance(tool_name, str) and tool_name.startswith("agent_"):
+            return self._hub_invoke(message, claims, tool_name, parameters, namespace, conn)
+
+        # A memory call made for a delegated task works on the memory that task grants.
+        task_id = parameters.pop("task_id", None)
+        try:
+            acting = self._acting_agent(claims, parameters)
+        except ValueError as exc:
+            return self._error(message["id"], f"Tool execution failed: {exc}")
         if "namespace" in parameters:
             named = parameters.pop("namespace")
             if claims.get("dlg"):
@@ -548,6 +793,19 @@ class ZettelSMCPServer:
         if tool_name not in _tools.TOOL_SPECS:
             return self._error(message["id"], f"Tool '{tool_name}' not found")
 
+        granted = ""
+        if task_id is not None:
+            if self.hub is None:
+                return self._error(message["id"], "Tool execution failed: no agent hub on this node "
+                                                  "(task_id is for tasks delegated through it)")
+            from zettelkasten_memory.adapters.smcp_hub import HubError
+
+            try:
+                namespace = self.hub.grant_namespace(acting, task_id, tool_name)
+            except HubError as exc:
+                return self._error(message["id"], f"Tool execution failed: {exc}")
+            author, granted = None, f"{acting} for {task_id}"
+
         if (
             (namespace in self.config.protected_namespaces or self._is_document(namespace))
             and not claims.get("adm")
@@ -566,7 +824,7 @@ class ZettelSMCPServer:
                 # who is writing, as authenticated: the key, and the person a
                 # trusted front end says it acts for. Never the client's word.
                 kid = str(claims.get("kid") or f"ns:{claims['ns']}")
-                writer = f"{author} via {kid}" if author else kid
+                writer = f"{granted or author} via {kid}" if (granted or author) else kid
                 result = self._dispatch(tool_name, parameters, namespace, author, writer)
         except (ValueError, KeyError, TypeError) as exc:
             return self._error(message["id"], f"Tool execution failed: {exc}")
@@ -749,19 +1007,23 @@ class ZettelSMCPServer:
             await asyncio.sleep(self.read_flush_secs)
             try:
                 self.flush_reads()
+                if self.hub is not None:
+                    self.hub.expire()   # overdue tasks expire (and tell their delegators) unasked
             except Exception:  # noqa: BLE001 - a failed background save is retried next round
                 logger.exception("saving access metadata failed")
 
-    def _handle_message(self, message: dict[str, Any], fed=None) -> dict[str, Any]:
+    def _handle_message(self, message: dict[str, Any], fed=None, conn=None) -> Any:
+        """The reply to one message; ``_MailWait`` when an inbox call should wait first
+        (only with ``conn``, i.e. from a live connection)."""
         msg_type = message.get("type")
         if msg_type == "handshake":
             return self._handle_handshake(message)
         if msg_type == "auth":
-            return self._handle_auth(message)
+            return self._handle_auth(message, conn)
         if msg_type == "capability_discovery":
             return self._handle_discovery(message)
         if msg_type == "tool_invoke":
-            return self._handle_tool_invoke(message, fed=fed)
+            return self._handle_tool_invoke(message, fed=fed, conn=conn)
         if msg_type == "heartbeat":
             return self._reply("heartbeat", {"status": "alive", "timestamp": time.time()})
         return self._error(str(message.get("id", "")), "Unknown message type")
@@ -783,6 +1045,22 @@ class ZettelSMCPServer:
         fed = self._new_fed_receiver() if self.config.federation_enabled else None
         session = None          # SMCP 4.0, once the client asked for it
         v4 = self._v4
+        conn: dict[str, Any] = {}   # per-connection: the authenticated agent (hub presence)
+
+        async def handle(message: dict[str, Any], plain: bool, key: str | None) -> Any:
+            def once(msg):
+                self._plain, self._conn_key = plain, key
+                try:
+                    return self._handle_message(msg, fed=fed, conn=conn)
+                finally:
+                    self._plain, self._conn_key = False, None
+
+            out = once(message)
+            if isinstance(out, _MailWait):
+                await self._wait_for_mail(out.agent, out.timeout)
+                out = once(out.retry)
+            return out
+
         try:
             async for raw in websocket:
                 if session is not None:
@@ -797,14 +1075,12 @@ class ZettelSMCPServer:
                     if mtype == "handshake":
                         out = {"type": "error", "payload": {"request_id": rid, "error": "Handshake already complete"}}
                     else:
-                        self._plain, self._conn_key = True, session.client_key
                         try:
-                            out = self._handle_message({"id": rid, "type": mtype, "payload": inner}, fed=fed)
+                            out = await handle({"id": rid, "type": mtype, "payload": inner},
+                                               True, session.client_key)
                         except Exception as exc:  # never let one bad frame kill the task
                             logger.warning("error handling message from %s: %s", peer, exc)
                             out = {"type": "error", "payload": {"request_id": rid, "error": "internal error"}}
-                        finally:
-                            self._plain, self._conn_key = False, None
                     await websocket.send(_json.dumps(session.wrap(out["type"], out["payload"])))
                     continue
                 try:
@@ -834,7 +1110,7 @@ class ZettelSMCPServer:
                         max_skew=self.config.max_skew,
                         replay_guard=replay_guard,
                     )
-                    response = self._handle_message(message, fed=fed)
+                    response = await handle(message, False, None)
                 except SMCPProtocolError as exc:
                     logger.warning("rejected message from %s: %s", peer, exc)
                     await websocket.send(_json.dumps(self._error("", str(exc))))
@@ -846,6 +1122,9 @@ class ZettelSMCPServer:
                 await websocket.send(_json.dumps(response))
         except websockets.ConnectionClosed:
             logger.info("connection closed: %s", peer)
+        finally:
+            if self.hub is not None and conn.get("agent"):
+                self.hub.disconnected(conn["agent"])
 
     def health(self) -> dict[str, Any]:
         """What ``GET /healthz`` answers: enough for a load balancer, a container

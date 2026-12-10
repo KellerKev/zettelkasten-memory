@@ -717,8 +717,40 @@ same file malgra's Rust implementation checks against).
 Forwarded requests carry a signed **delegation chain** (SMCP spec §6), one link per
 hop, each able only to narrow permissions, tools, the hop budget and the lifetime.
 The node verifies the chain, checks the task against the narrowed scope (`task:<type>`
-and any named `tool`), and acknowledges with that scope and the forwarding path.
+and any named `tool`), and then runs it, inside that scope:
+
+| task | what runs |
+|---|---|
+| `{"type": "memory", "tool": "memory_search", "parameters": {...}}` | the memory tool, in the namespace `ZETTEL_SMCP_FEDERATION_USERS` maps the token's user to (`alice@example.com=team-a`); read tools and `memory_store` only, never a delete |
+| `{"type": "agent", "to": "researcher", "task": "...", "input": {...}}` | a task for one of the [hub's](#agent-hub) agents, from `node:<sender>/<user>` |
+| `{"type": "agent_status", "task_id": "..."}` | how that task is going (only for the node and user who sent it) |
+
+These run only with a client token the node verifies against
+`ZETTEL_SMCP_FEDERATION_ISSUER_KEY`. Without that key nothing proves who the user
+is, and the node refuses them. Any other task type is acknowledged with the scope
+and the forwarding path, as malgra's server does.
 `ZETTEL_SMCP_FEDERATION_REQUIRE_CHAIN=1` refuses peers that forward without a chain.
+
+### Agent hub
+
+`ZETTEL_SMCP_HUB=1` makes the server the place where its agents find each other
+(`agent_register`, `agent_list` with presence), leave each other messages
+(`agent_send`, `agent_inbox` with a long-poll `wait`, `agent_ack`) and hand
+each other work (`agent_delegate`, `agent_task_update`, `agent_task_status`,
+`agent_tasks`, `agent_task_cancel`). Names come from the keys
+(`ZETTEL_SMCP_AGENTS`), never from what an agent claims.
+
+A delegated task can lend the assignee memory tools on the delegator's
+namespace while the task is open (`grant`; read tools and `memory_store`,
+never a delete). The assignee passes `task_id` with the memory call. A task
+delegated further (`parent_task`) only ever narrows: the grant, the lifetime
+and the hop budget, as in SMCP's delegation chains, and no agent appears
+twice.
+
+Who may contact whom is set by a policy (`ZETTEL_SMCP_HUB_POLICY`), and every
+hub event goes to a hash-chained audit log that holds no message bodies.
+[deployment.md](deployment.md#agents-working-together-the-hub) covers the
+settings, an example exchange, the policy format and verifying the audit log.
 
 ### Consuming from an agent
 
@@ -1267,6 +1299,7 @@ Here's what's planned for future releases:
 
 - ~~**Pre-built embedding providers**~~ ✅ — OpenAI, Cohere, Voyage, sentence-transformers, Ollama, Snowflake Cortex, OpenAI-compatible gateways
 - ~~**Vector compression**~~ ✅ — rotation + packed 4-bit codes, 7.1–7.9x smaller than float32 (measured; ranking approximate after a reload)
+- ~~**Agents working together**~~ ✅ — an agent hub in the SMCP server: registry and presence, durable mailboxes with long-poll, delegated tasks with status and results, memory grants that only narrow down a delegation chain, a who-may-contact-whom policy, a hash-chained audit log; forwarded federation tasks now run (memory tools, tasks for a hub agent)
 - ~~**Central deployment**~~ ✅ — Docker Compose with Caddy TLS, systemd units, `/healthz`, SSH jump-host and rixi-gateway DMZ recipes (tested), an SMCP 4.0 client (Python, shell, MCP bridge), checked against the published 4.0 test vectors
 - ~~**Measured answers**~~ ✅ — end-to-end QA on LoCoMo and LongMemEval with a local reader, against a whole-conversation and a plain-files (grep + read) agent baseline; LongMemEval retrieval
 - ~~**Measured search quality**~~ ✅ — LoCoMo retrieval benchmark; hybrid fusion tuned (default with a provider), optional rerankers (cross-encoder, Cohere, Jina, Voyage, llama.cpp), spread-scaled importance/recency weights, adaptive capped linking, 20,000-memory default cap with measured costs
