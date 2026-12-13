@@ -608,6 +608,11 @@ class ProofValidator:
         # Replay: single-use nonce, remembered until its proof has expired (never forgotten
         # while the proof could still be used).
         nonce = proof.get("nonce", "")
+        claim = getattr(self._seen_nonces, "claim", None)
+        if claim is not None:  # shared with other processes: check and record in one step
+            if not nonce or not claim(nonce, expires_at, now):
+                raise ValueError("nonce replay or missing")
+            return proof
         if not nonce or nonce in self._seen_nonces:
             raise ValueError("nonce replay or missing")
         if len(self._seen_nonces) >= self._max_nonces:
@@ -617,6 +622,55 @@ class ProofValidator:
                 raise ValueError("too many proofs in flight")
         self._seen_nonces[nonce] = expires_at
         return proof
+
+
+class SharedNonces:
+    """Used forwarding-proof nonces, shared by every server process that serves one store
+    (a file next to it, under its lock): a proof used on one replica is used up on all.
+    Nonces are random and say nothing; each is kept until its proof expires."""
+
+    def __init__(self, path: str, max_nonces: int = 100_000) -> None:
+        self.path = path
+        self.max_nonces = max_nonces
+
+    def claim(self, nonce: str, until: float, now: float) -> bool:
+        """Record ``nonce``; False if it was used already (or too many are in flight)."""
+        import os
+
+        from zettelkasten_memory.storelock import atomic_write, store_lock
+
+        if any(c.isspace() for c in nonce):
+            return False
+        with store_lock(self.path):
+            live: dict[str, float] = {}
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) == 2:
+                            try:
+                                live[parts[0]] = float(parts[1])
+                            except ValueError:
+                                continue
+            except FileNotFoundError:
+                pass
+            if nonce in live:
+                return False
+            expired = [n for n, t in live.items() if t < now]
+            if len(live) >= self.max_nonces or len(expired) > 1_000:
+                for n in expired:
+                    del live[n]
+                if len(live) >= self.max_nonces:
+                    return False
+                live[nonce] = until
+                atomic_write(self.path, "".join(f"{n} {t}\n" for n, t in live.items()).encode())
+                return True
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, f"{nonce} {until}\n".encode())
+            finally:
+                os.close(fd)
+            return True
 
 
 # ───────────────────────── receiver (server side) ──────────────────────────

@@ -362,6 +362,8 @@ def _server(tmp_path, **cfg) -> ZettelSMCPServer:
         "admin_keys": frozenset({"key-adm"}),
         "hub_enabled": True,
         "agents": {"key-a": "alice", "key-b": "bob"},
+        # alice and bob are in different namespaces: these tests let them meet
+        "hub_policy": "open",
     }
     config = SMCPServerConfig(**{**settings, **cfg})
     return ZettelSMCPServer(ZettelMemory(), config, str(tmp_path / "memory.bin"), encrypt=False)

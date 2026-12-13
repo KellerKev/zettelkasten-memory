@@ -170,17 +170,25 @@ message-freshness window, and per-connection replay rejection.
   lifetime and the hop budget can only shrink, and the chain cannot loop.
   Ending a task ends what was delegated from it.
 - **Policy** (`ZETTEL_SMCP_HUB_POLICY`) decides who may message or delegate to
-  whom. Without one, every agent of the server may contact every other, and
-  agent names are visible to all of them. A server with several tenants
-  should set a policy, and it logs a warning if it has none.
+  whom. On a server with several namespaces the default keeps each
+  namespace's agents among themselves: an agent neither reaches nor sees the
+  names of agents in a namespace it does not belong to. `open` lifts that
+  (and is logged as a warning when several namespaces are served).
 - **Limits** on message size, inbox size and lifetime cap what one agent can
   push onto another. A full inbox refuses mail; nothing is dropped.
-- **At rest.** The hub's state (messages, task inputs and results) is
-  encrypted with the memory key. The audit log holds metadata only (who, what,
-  to whom, sizes, statuses) and is hash-chained: `verify-audit` finds a
-  changed or removed line. It cannot detect the file being rewritten from that
-  line on by someone with write access, so ship it off the host if that
-  matters.
+- **At rest.** The hub's state (messages, task inputs and results) is an
+  encrypted snapshot plus a journal of changes. Each journal record is sealed
+  with AES-256-GCM under a key kept inside the encrypted snapshot, bound to its
+  position, so an altered, reordered or removed record is refused at start.
+  The audit log holds metadata only (who, what, to whom, sizes, statuses) and
+  is hash-chained: `verify-audit` finds a changed or removed line. Someone with
+  write access could rewrite it from some line on; `ZETTEL_SMCP_HUB_AUDIT_SINK`
+  copies every entry off the host as it is written (a file elsewhere, syslog,
+  HTTPS), and `verify-audit --against` then finds a rewritten or shortened log.
+  The copy is only as safe as the place it goes to.
+- **Several processes** sharing one store take a file lock for each call, so
+  none of them overwrites what another wrote, the audit chain stays one chain,
+  and a forwarding proof used on one is used up on all.
 - **Forwarded federation tasks run** (memory tools, hub tasks) only for a
   client token verified against the configured issuer key. They run inside
   the delegation chain's narrowed scope, in the namespace mapped to the

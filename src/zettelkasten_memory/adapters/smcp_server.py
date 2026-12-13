@@ -62,14 +62,20 @@ All secrets come from environment variables (never CLI flags):
                              mailboxes and delegated tasks between the agents
     ZETTEL_SMCP_AGENTS       api_key=agent_name pairs (a key without one is known
                              by its namespace)
-    ZETTEL_SMCP_HUB_POLICY   who may message/delegate to whom: JSON or a JSON file
-                             (unset: everybody)
+    ZETTEL_SMCP_HUB_POLICY   who may message/delegate to whom: JSON or a JSON file,
+                             `same-namespace` or `open` (unset: same-namespace when
+                             the server serves several namespaces, else open)
     ZETTEL_SMCP_HUB_STATE / HUB_AUDIT  files (default <store>.hub, <hub>.audit.jsonl)
+    ZETTEL_SMCP_HUB_AUDIT_SINK  a copy of every audit entry off the host: file:PATH,
+                             syslog://host:514, syslog+tcp://host:port or https://URL
+                             (bearer token: ZETTEL_SMCP_HUB_AUDIT_SINK_TOKEN)
     ZETTEL_SMCP_HUB_MAX_BYTES / HUB_INBOX_LIMIT / HUB_MAX_TTL  limits (64 KiB,
                              1000 unread, 30 days)
     ZETTEL_SMCP_FEDERATION_USERS  user=namespace pairs: where a forwarded memory
                              task of that (verified) user runs
     ZETTEL_SMCP_HOST/PORT    bind address (default 127.0.0.1:8765)
+    ZETTEL_SMCP_REUSE_PORT   let several server processes listen on one port (Linux,
+                             BSD; they share the store, the hub and the nonces)
     ZETTEL_SMCP_TOKEN_TTL    JWT lifetime seconds (default 3600)
     ZETTEL_SMCP_MAX_SKEW     accepted message-timestamp skew (default 300, 0=off)
     ZETTEL_SMCP_MAX_MESSAGE_BYTES  websocket frame cap (default 1 MiB)
@@ -131,13 +137,20 @@ def _deletes(tool_name: str, parameters: dict[str, Any]) -> bool:
 
 
 @dataclass
-class _MailWait:
-    """Returned instead of a reply when an inbox is empty and the caller asked to wait:
-    the connection waits for mail (or the time), then handles ``retry``."""
+class _Wait:
+    """Returned instead of a reply when the caller asked to wait for something (mail in an
+    inbox, a task to change): the connection waits until ``ready()`` or the time is up,
+    woken whenever ``key`` changes, then answers with ``then()``. A waiting call does not
+    hold up the connection's other requests (SMCP 4.0)."""
 
-    agent: str
+    key: str
     timeout: float
-    retry: dict[str, Any]
+    ready: Any  # () -> bool
+    then: Any   # () -> the reply (or, from the federation hook, the result)
+
+
+#: calls one connection may have waiting at once; more are answered at once
+MAX_WAITS_PER_CONNECTION = 16
 
 
 def _protocol_major(version: str) -> str:
@@ -212,9 +225,12 @@ class SMCPServerConfig:
     # this server. An agent's name is its key's entry in `agents`, else its namespace.
     hub_enabled: bool = False
     agents: dict[str, str] = field(default_factory=dict)  # api_key -> agent name
-    hub_policy: str = ""        # JSON, or a path to a JSON file; empty: everybody may contact everybody
+    hub_policy: str = ""        # JSON, a JSON file, same-namespace or open; empty: see _build_hub
     hub_state: str = ""         # empty: <persist path>.hub (in memory without a store file)
     hub_audit: str = ""         # empty: <hub state>.audit.jsonl (in memory without one)
+    hub_audit_sink: str = ""    # file:PATH, syslog://host:port, https://URL: a copy off the host
+    hub_audit_sink_token: str = ""
+    reuse_port: bool = False    # several processes on one port (they share every file)
     hub_max_bytes: int = 65_536
     hub_inbox_limit: int = 1_000
     hub_max_ttl: float = 30 * 86_400.0
@@ -380,6 +396,9 @@ class SMCPServerConfig:
             hub_policy=hub_policy,
             hub_state=_env("HUB_STATE", env),
             hub_audit=_env("HUB_AUDIT", env),
+            hub_audit_sink=_env("HUB_AUDIT_SINK", env),
+            hub_audit_sink_token=_env("HUB_AUDIT_SINK_TOKEN", env),
+            reuse_port=_env("REUSE_PORT", env).lower() in ("1", "true", "yes"),
             hub_max_bytes=int(_env("HUB_MAX_BYTES", env, "65536")),
             hub_inbox_limit=int(_env("HUB_INBOX_LIMIT", env, "1000")),
             hub_max_ttl=float(_env("HUB_MAX_TTL", env, str(30 * 86_400))),
@@ -424,6 +443,7 @@ class ZettelSMCPServer:
         # set only while one SMCP 4.0 message is handled (the handlers are synchronous)
         self._plain = False
         self._conn_key: str | None = None
+        self._rid = ""
         # Independent of the channel secret by design (see SMCPServerConfig).
         # An explicit secret is stable across restarts/replicas; otherwise a
         # random per-process secret is used (outstanding tokens are invalidated
@@ -435,33 +455,46 @@ class ZettelSMCPServer:
         self._reads_dirty = False
         self.read_flush_secs = 30.0
         # Forwarding-proof nonces, shared by every connection's receiver: a proof used on one
-        # connection is used up on all of them (kept until the proof expires).
-        self._fed_nonces: dict[str, float] = {}
+        # connection is used up on all of them (kept until the proof expires); with a store
+        # file, by every server process sharing it too.
+        self._fed_nonces: Any = {}
+        if persist_path and config.federation_enabled:
+            from zettelkasten_memory.adapters.smcp_federation import SharedNonces
+
+            self._fed_nonces = SharedNonces(f"{persist_path}.fednonces")
+        # calls waiting for something: "mail:<agent>" / "task:<id>" -> [(loop, future)]
+        self._waiters: dict[str, list] = {}
         self.hub = self._build_hub() if config.hub_enabled else None
-        # inboxes waiting for mail: agent -> [(loop, future)]
-        self._mail_waiters: dict[str, list] = {}
 
     def _build_hub(self):
-        from zettelkasten_memory.adapters.smcp_hub import AgentHub, AuditLog, HubPolicy
+        from zettelkasten_memory.adapters.smcp_hub import AgentHub, AuditLog, AuditSink, HubPolicy
 
         cfg = self.config
         state = cfg.hub_state or (f"{self.persist_path}.hub" if self.persist_path else "")
         audit = cfg.hub_audit or (f"{state}.audit.jsonl" if state else "")
-        known = {cfg.agents.get(key, ns) for key, ns in cfg.api_keys.items()}
+        namespaces: dict[str, set[str]] = {}
+        for key, ns in cfg.api_keys.items():
+            namespaces.setdefault(cfg.agents.get(key, ns), set()).add(ns)
+        several = len(set(cfg.api_keys.values())) > 1
+        # Several namespaces are several tenants: by default their agents meet only their own.
+        policy = HubPolicy.from_setting(cfg.hub_policy, "same-namespace" if several else "open")
         hub = AgentHub(
-            HubPolicy.from_setting(cfg.hub_policy),
+            policy,
             state_path=state or None,
             encrypt=self.encrypt,
-            audit=AuditLog(audit or None),
-            known_agents=known,
+            audit=AuditLog(audit or None, sink=AuditSink.from_setting(
+                cfg.hub_audit_sink, cfg.hub_audit_sink_token or None)),
+            agent_namespaces=namespaces,
+            federated_namespaces=cfg.federation_users,
             max_bytes=cfg.hub_max_bytes,
             inbox_limit=cfg.hub_inbox_limit,
             max_ttl=cfg.hub_max_ttl,
         )
-        hub.on_deliver = self._wake
-        if hub.policy.open and len(set(cfg.api_keys.values())) > 1:
-            logger.warning("agent hub without a policy: every agent of this server may message "
-                           "and delegate to every other (ZETTEL_SMCP_HUB_POLICY restricts it)")
+        hub.on_deliver = lambda agent: self._wake(f"mail:{agent}")
+        hub.on_task_change = lambda task_id: self._wake(f"task:{task_id}")
+        if hub.policy.open and several:
+            logger.warning("agent hub with an open policy: every agent of this server may message "
+                           "and delegate to every other, across namespaces")
         return hub
 
     def _agent_of(self, claims: dict[str, Any]) -> str:
@@ -478,24 +511,33 @@ class ZettelSMCPServer:
             raise ValueError("bad as_agent")
         return named
 
-    def _wake(self, agent: str) -> None:
-        for loop, fut in self._mail_waiters.pop(agent, []):
+    def _wake(self, key: str) -> None:
+        for loop, fut in self._waiters.pop(key, []):
             loop.call_soon_threadsafe(lambda f=fut: f.done() or f.set_result(None))
 
-    async def _wait_for_mail(self, agent: str, timeout: float) -> None:
+    async def _wait_for(self, key: str, timeout: float) -> None:
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        self._mail_waiters.setdefault(agent, []).append((loop, fut))
+        self._waiters.setdefault(key, []).append((loop, fut))
         try:
             await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
             pass
         finally:
-            waiters = self._mail_waiters.get(agent)
+            waiters = self._waiters.get(key)
             if waiters and (loop, fut) in waiters:
                 waiters.remove((loop, fut))
                 if not waiters:
-                    del self._mail_waiters[agent]
+                    del self._waiters[key]
+
+    async def _finish_wait(self, wait: _Wait) -> None:
+        """Wait until ``wait`` is ready or its time is up (whatever wakes its key)."""
+        deadline = time.monotonic() + wait.timeout
+        while not wait.ready():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            await self._wait_for(wait.key, left)
 
     def _new_fed_receiver(self):
         """Build fresh per-connection federation state (ECDH sessions scoped to one
@@ -523,7 +565,11 @@ class ZettelSMCPServer:
         ``memory``: ``{"type": "memory", "tool": "memory_search", "parameters": {...}}`` in the
         namespace mapped to the token's user (FEDERATION_USERS; never a delete).
         ``agent``: ``{"type": "agent", "to": "<agent>", "task": "...", "input": {...}}`` becomes a
-        hub task for that agent; ``agent_status`` (``task_id``) asks how it is going.
+        hub task for that agent; ``agent_status`` (``task_id``) asks how it is going. With
+        ``wait`` (seconds, at most 25) the answer waits: ``agent`` until the task is finished,
+        ``agent_status`` until it changes after ``after`` (an ``updated_at`` already seen;
+        default: now). The A2A protocol has no way back to the sender, so this is how a
+        sender hears of a change without asking over and over.
         Only with a client token verified against the issuer key, inside the scope its delegation
         chain grants (the receiver has checked ``task:<type>`` and the tool already). Any other task
         type is acknowledged without running, as before."""
@@ -555,18 +601,49 @@ class ZettelSMCPServer:
             return {"status": "success", "processed_by": self.config.node_id, "result": result}
         if self.hub is None:
             raise PermissionError("the agent hub is not enabled on this node")
+        from zettelkasten_memory.adapters.smcp_hub import MAX_WAIT, TERMINAL
+
         sender = f"node:{from_node}/{user}"
+        try:
+            wait = min(max(float(task.get("wait") or 0), 0.0), MAX_WAIT)
+        except (TypeError, ValueError):
+            raise ValueError("wait must be a number of seconds") from None
         if kind == "agent":
             path = metadata["delegation"].get("path") or [from_node]
             out = self.hub.external_delegate(sender, task, path)
+            task_id, after = out["task_id"], None
         else:
             out = self.hub.external_status(sender, task.get("task_id"))
-        return {"status": "success", "processed_by": self.config.node_id, "result": out}
+            task_id = out["id"]
+            after = task.get("after")
+            after = float(after) if isinstance(after, (int, float)) else out["updated_at"]
+
+        def answer() -> dict[str, Any]:
+            view = self.hub.external_status(sender, task_id)
+            if kind == "agent":
+                view = {"task_id": task_id, **view}
+            return {"status": "success", "processed_by": self.config.node_id, "result": view}
+
+        def ready() -> bool:
+            view = self.hub.external_status(sender, task_id)
+            if view["status"] in TERMINAL:
+                return True
+            return after is not None and view["updated_at"] > after
+
+        if wait <= 0 or ready():
+            if kind == "agent" and wait <= 0:
+                return {"status": "success", "processed_by": self.config.node_id, "result": out}
+            return answer()
+        return _Wait(f"task:{task_id}", wait, ready, answer)
 
     # -- message handlers ------------------------------------------------
 
     def _reply(self, msg_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self._plain:
+            if self._rid and "request_id" not in payload:
+                # answers may come out of order (a call that waits does not hold up the
+                # next), so each says which request it answers
+                payload = {**payload, "request_id": self._rid}
             return {"type": msg_type, "payload": payload}    # the 4.0 session seals it
         return make_message(self.crypto, msg_type, payload)
 
@@ -700,6 +777,7 @@ class ZettelSMCPServer:
         """An ``agent_*`` tool. The agent is the authenticated one; a trusted front end (a
         delegate key) may say which of its agents a call is for (``as_agent``)."""
         from zettelkasten_memory.adapters.smcp_hub import HUB_TOOL_SPECS, MAX_WAIT, HubError
+        from zettelkasten_memory.storelock import StoreLockedError
 
         if self.hub is None:
             return self._error(message["id"], f"Tool '{tool_name}' not found (no agent hub on this node)")
@@ -720,6 +798,8 @@ class ZettelSMCPServer:
                                    admin=bool(claims.get("adm")))
         except (HubError, PermissionError, TypeError) as exc:
             return self._error(message["id"], f"Tool execution failed: {exc}")
+        except StoreLockedError:
+            return self._error(message["id"], "Tool execution failed: the hub is busy, try again")
         if tool_name == "agent_inbox" and not result["messages"] and conn is not None:
             try:
                 wait = min(float(parameters.get("wait") or 0), MAX_WAIT)
@@ -730,7 +810,10 @@ class ZettelSMCPServer:
                 original = dict(message["payload"].get("parameters") or {})
                 retry = {**message, "payload": {**message["payload"],
                                                 "parameters": {**original, "wait": 0}}}
-                return _MailWait(agent, wait, retry)
+                kind = parameters.get("kind") if isinstance(parameters.get("kind"), str) else None
+                return _Wait(f"mail:{agent}", wait,
+                             lambda: self.hub.has_mail(agent, kind),
+                             lambda: self._handle_message(retry, conn=conn))
         return self._reply("tool_response", {"tool_name": tool_name, "result": result, "status": "success"})
 
     def _handle_tool_invoke(self, message: dict[str, Any], fed=None, conn=None) -> dict[str, Any]:
@@ -757,6 +840,18 @@ class ZettelSMCPServer:
                     result = fed.forward(params)
             except Exception as exc:  # noqa: BLE001 - report federation failures over the wire
                 return self._error(message["id"], f"federation error: {exc}")
+            if isinstance(result, _Wait):   # a forwarded task that waits for a change
+                inner = result
+
+                def reply() -> dict[str, Any]:
+                    try:
+                        out = inner.then()
+                    except Exception as exc:  # noqa: BLE001
+                        return self._error(message["id"], f"federation error: {exc}")
+                    return self._reply("tool_response", {"tool_name": tool_name, "result": out,
+                                                         "status": "success"})
+
+                return _Wait(inner.key, inner.timeout, inner.ready, reply)
             return self._reply("tool_response", {"tool_name": tool_name, "result": result, "status": "success"})
 
         parameters = dict(payload.get("parameters") or {})
@@ -1009,12 +1104,25 @@ class ZettelSMCPServer:
                 self.flush_reads()
                 if self.hub is not None:
                     self.hub.expire()   # overdue tasks expire (and tell their delegators) unasked
+                    self.hub.flush()    # this process is alive (presence); when agents were seen
             except Exception:  # noqa: BLE001 - a failed background save is retried next round
                 logger.exception("saving access metadata failed")
 
+    async def _watch_loop(self, every: float = 0.5) -> None:
+        """While calls wait, notice what other server processes sharing the hub wrote
+        (new mail, changed tasks) and wake them."""
+        while True:
+            await asyncio.sleep(every)
+            if self.hub is None or not self._waiters:
+                continue
+            try:
+                self.hub.poll()
+            except Exception:  # noqa: BLE001 - retried next round
+                logger.exception("reading the hub's journal failed")
+
     def _handle_message(self, message: dict[str, Any], fed=None, conn=None) -> Any:
-        """The reply to one message; ``_MailWait`` when an inbox call should wait first
-        (only with ``conn``, i.e. from a live connection)."""
+        """The reply to one message; ``_Wait`` when the call should wait first (only from a
+        live connection: ``conn`` for an inbox, ``fed`` for a forwarded task)."""
         msg_type = message.get("type")
         if msg_type == "handshake":
             return self._handle_handshake(message)
@@ -1046,20 +1154,32 @@ class ZettelSMCPServer:
         session = None          # SMCP 4.0, once the client asked for it
         v4 = self._v4
         conn: dict[str, Any] = {}   # per-connection: the authenticated agent (hub presence)
+        send_lock = asyncio.Lock()  # one frame at a time, sealed in the order it is sent
+        waiting: set[asyncio.Task] = set()
 
-        async def handle(message: dict[str, Any], plain: bool, key: str | None) -> Any:
-            def once(msg):
-                self._plain, self._conn_key = plain, key
-                try:
-                    return self._handle_message(msg, fed=fed, conn=conn)
-                finally:
-                    self._plain, self._conn_key = False, None
+        def once(fn, plain: bool, key: str | None, rid: str) -> Any:
+            self._plain, self._conn_key, self._rid = plain, key, rid
+            try:
+                return fn()
+            finally:
+                self._plain, self._conn_key, self._rid = False, None, ""
 
-            out = once(message)
-            if isinstance(out, _MailWait):
-                await self._wait_for_mail(out.agent, out.timeout)
-                out = once(out.retry)
-            return out
+        async def send(out: dict[str, Any], sealed: bool) -> None:
+            async with send_lock:
+                frame = session.wrap(out["type"], out["payload"]) if sealed else out
+                await websocket.send(_json.dumps(frame))
+
+        async def answer_later(wait: _Wait, rid: str, key: str | None) -> None:
+            try:
+                await self._finish_wait(wait)
+                out = once(wait.then, True, key, rid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("error finishing a waiting call from %s: %s", peer, exc)
+                out = {"type": "error", "payload": {"request_id": rid, "error": "internal error"}}
+            try:
+                await send(out, True)
+            except websockets.ConnectionClosed:
+                pass
 
         try:
             async for raw in websocket:
@@ -1069,19 +1189,29 @@ class ZettelSMCPServer:
                         inner = session.verify_client(inner, require=self.config.require_client_key)
                     except (v4.V4Error, ValueError, TypeError) as exc:
                         logger.warning("refused SMCP 4.0 message from %s: %s", peer, exc)
-                        await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": str(exc)})))
+                        async with send_lock:
+                            await websocket.send(_json.dumps(v4.plain_envelope("error", {"error": str(exc)})))
                         await websocket.close(code=1008, reason="SMCP 4.0 message refused")
                         return
                     if mtype == "handshake":
                         out = {"type": "error", "payload": {"request_id": rid, "error": "Handshake already complete"}}
                     else:
+                        msg = {"id": rid, "type": mtype, "payload": inner}
                         try:
-                            out = await handle({"id": rid, "type": mtype, "payload": inner},
-                                               True, session.client_key)
+                            out = once(lambda: self._handle_message(msg, fed=fed, conn=conn),
+                                       True, session.client_key, rid)
                         except Exception as exc:  # never let one bad frame kill the task
                             logger.warning("error handling message from %s: %s", peer, exc)
                             out = {"type": "error", "payload": {"request_id": rid, "error": "internal error"}}
-                    await websocket.send(_json.dumps(session.wrap(out["type"], out["payload"])))
+                        if isinstance(out, _Wait):
+                            if len(waiting) < MAX_WAITS_PER_CONNECTION:
+                                # answered when ready; the next requests go on meanwhile
+                                task = asyncio.ensure_future(answer_later(out, rid, session.client_key))
+                                waiting.add(task)
+                                task.add_done_callback(waiting.discard)
+                                continue
+                            out = once(out.then, True, session.client_key, rid)
+                    await send(out, True)
                     continue
                 try:
                     first = _json.loads(raw)
@@ -1110,7 +1240,12 @@ class ZettelSMCPServer:
                         max_skew=self.config.max_skew,
                         replay_guard=replay_guard,
                     )
-                    response = await handle(message, False, None)
+                    response = once(lambda: self._handle_message(message, fed=fed, conn=conn),
+                                    False, None, "")
+                    if isinstance(response, _Wait):
+                        # version 3 clients expect answers in order: this one waits in line
+                        await self._finish_wait(response)
+                        response = once(response.then, False, None, "")
                 except SMCPProtocolError as exc:
                     logger.warning("rejected message from %s: %s", peer, exc)
                     await websocket.send(_json.dumps(self._error("", str(exc))))
@@ -1123,6 +1258,8 @@ class ZettelSMCPServer:
         except websockets.ConnectionClosed:
             logger.info("connection closed: %s", peer)
         finally:
+            for task in list(waiting):
+                task.cancel()
             if self.hub is not None and conn.get("agent"):
                 self.hub.disconnected(conn["agent"])
 
@@ -1150,6 +1287,7 @@ class ZettelSMCPServer:
     async def serve(self) -> None:
         from websockets.asyncio.server import serve
 
+        extra = {"reuse_port": True} if self.config.reuse_port else {}
         async with serve(
             self._connection,
             self.config.host,
@@ -1158,6 +1296,7 @@ class ZettelSMCPServer:
             ping_interval=20,
             ping_timeout=10,
             process_request=self._process_request,
+            **extra,
         ):
             logger.info(
                 "SMCP memory server %r listening on ws://%s:%d (%d api key(s); GET /healthz)",
@@ -1180,11 +1319,16 @@ class ZettelSMCPServer:
                 except (NotImplementedError, RuntimeError):  # pragma: no cover - e.g. Windows
                     pass
             flusher = asyncio.ensure_future(self._flush_loop())
+            watcher = asyncio.ensure_future(self._watch_loop())
             try:
                 await stop
             finally:
                 flusher.cancel()
+                watcher.cancel()
                 self.flush_reads()
+                if self.hub is not None:
+                    self.hub.close()
+                    self.hub.audit.close()
 
 
 def main() -> None:

@@ -38,6 +38,8 @@ authenticated, never one a client names.
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -48,7 +50,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,10 @@ DEFAULT_DEPTH = 3  # links a chain may have unless the root task says otherwise
 MAX_DEPTH = 8  # whatever it says (SMCP's ceiling too)
 MAX_WAIT = 25.0  # seconds an inbox call may wait for mail (clients time out at 30)
 DAY = 86_400.0
+PRESENCE_STALE = 120.0  # a server process silent this long has stopped: its presence is gone
+COMPACT_RECORDS = 2_000  # journal records (or bytes, below) before it is folded into a snapshot
+COMPACT_BYTES = 8 << 20
+_KINDS = ("profiles", "messages", "tasks", "contacts", "last_seen", "homes", "presence", "procs")
 
 
 class HubError(ValueError):
@@ -144,23 +150,32 @@ class HubPolicy:
     """Who may message or delegate to whom.
 
     ``{"groups": {"ops": ["alice", "bob"]},
+       "same_namespace": true,
        "rules": [{"from": "@ops", "to": "*", "allow": ["message", "delegate"]},
                  {"from": "*", "to": "oncall", "allow": ["message"]}]}``
 
     A pattern is an agent name, a glob (``build-*``), or ``@group``. Agents of a
     federated node appear as ``node:<node id>/<user>``. A request is allowed when
-    any rule allows it; with no policy at all (``HubPolicy(None)``) everything
-    is. An agent may always message itself and answer whoever wrote to it (the
-    hub checks that, not the policy)."""
+    any rule allows it, or (``same_namespace``) when both agents belong to one
+    namespace: an agent belongs to its keys' namespaces, a federated user to the
+    namespace it is mapped to. ``HubPolicy(None)`` allows everything;
+    ``HubPolicy.same_namespace_only()`` only the namespace rule. An agent may
+    always message itself and answer whoever wrote to it (the hub checks that,
+    not the policy)."""
 
     def __init__(self, spec: dict | None) -> None:
         self.open = spec is None
+        self.same_namespace = False
         self.groups: dict[str, set[str]] = {}
         self.rules: list[tuple[str, str, frozenset[str]]] = []
         if spec is None:
             return
-        if not isinstance(spec, dict) or set(spec) - {"groups", "rules"}:
-            raise ValueError("hub policy: an object with 'groups' and 'rules'")
+        if not isinstance(spec, dict) or set(spec) - {"groups", "rules", "same_namespace"}:
+            raise ValueError("hub policy: an object with 'groups', 'rules' and 'same_namespace'")
+        same = spec.get("same_namespace", False)
+        if not isinstance(same, bool):
+            raise ValueError("hub policy: 'same_namespace' is true or false")
+        self.same_namespace = same
         groups = spec.get("groups") or {}
         if not isinstance(groups, dict):
             raise ValueError("hub policy: 'groups' maps a name to a list of agents")
@@ -185,11 +200,18 @@ class HubPolicy:
             self.rules.append((frm, to, frozenset(allow)))
 
     @classmethod
-    def from_setting(cls, value: str) -> "HubPolicy":
-        """A policy from a setting: empty (open), inline JSON, or a JSON file path."""
-        value = (value or "").strip()
-        if not value:
+    def same_namespace_only(cls) -> "HubPolicy":
+        return cls({"same_namespace": True})
+
+    @classmethod
+    def from_setting(cls, value: str, default: str = "open") -> "HubPolicy":
+        """A policy from a setting: ``open``, ``same-namespace``, inline JSON, or a JSON
+        file path; empty means ``default``."""
+        value = (value or "").strip() or default
+        if value == "open":
             return cls(None)
+        if value in ("same-namespace", "same_namespace", "namespace"):
+            return cls.same_namespace_only()
         text = value if value.startswith("{") else Path(value).expanduser().read_text("utf-8")
         try:
             return cls(json.loads(text))
@@ -201,8 +223,16 @@ class HubPolicy:
             return agent in self.groups.get(pattern[1:], ())
         return fnmatch.fnmatchcase(agent, pattern)
 
-    def allows(self, sender: str, recipient: str, kind: str) -> bool:
+    def allows(
+        self,
+        sender: str,
+        recipient: str,
+        kind: str,
+        same_namespace: Callable[[], bool] | None = None,
+    ) -> bool:
         if self.open or sender == recipient:
+            return True
+        if self.same_namespace and same_namespace is not None and same_namespace():
             return True
         return any(
             kind in allow and self._match(frm, sender) and self._match(to, recipient)
@@ -218,62 +248,285 @@ def _entry_hash(prev: str, entry: dict) -> str:
     return hashlib.sha256((prev + "\n" + body).encode()).hexdigest()
 
 
+def _last_lines(path: Path, n: int) -> list[bytes]:
+    """The last ``n`` non-empty lines of a file, read from its end."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        end = pos = fh.tell()
+        data = b""
+        while pos > 0 and data.count(b"\n") <= n:
+            step = min(65_536, pos)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+    lines = [line for line in data.split(b"\n") if line.strip()]
+    if pos > 0 and lines:  # the first one may be cut
+        lines = lines[1:]
+    return lines[-n:] if end else []
+
+
+class AuditSink:
+    """A copy of every audit entry, kept where the server's host cannot rewrite it.
+
+    ``file:/mnt/worm/hub-audit.jsonl`` (or a bare path) appends to a second file:
+    another disk, an append-only (``chattr +a``) file, a remote mount.
+    ``syslog://host:514`` (UDP), ``syslog+tcp://host:6514`` send each entry to a
+    syslog collector. ``https://collector/ingest`` posts batches of JSON lines
+    (``Authorization: Bearer $ZETTEL_SMCP_HUB_AUDIT_SINK_TOKEN`` when set).
+
+    Entries go out from a background thread, so a slow sink never holds up a
+    call; what cannot be sent is retried, and kept (up to ``backlog`` entries)
+    while the sink is down. ``python -m zettelkasten_memory.adapters.smcp_hub
+    verify-audit LOG --against COPY`` then finds a log rewritten on the host."""
+
+    def __init__(self, target: str, *, token: str | None = None, backlog: int = 100_000) -> None:
+        import queue
+
+        self.target = target
+        self.token = token
+        self._queue: queue.Queue = queue.Queue(maxsize=backlog)
+        self._dropped = 0
+        self._send = self._sender(target)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="hub-audit-sink", daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def from_setting(cls, value: str, token: str | None = None) -> "AuditSink | None":
+        value = (value or "").strip()
+        return cls(value, token=token) if value else None
+
+    def _sender(self, target: str) -> Callable[[list[str]], None]:
+        from urllib.parse import urlsplit
+
+        if target.startswith(("http://", "https://")):
+            import urllib.request
+
+            def post(lines: list[str]) -> None:
+                req = urllib.request.Request(
+                    target,
+                    data=("\n".join(lines) + "\n").encode(),
+                    method="POST",
+                    headers={"Content-Type": "application/x-ndjson"},
+                )
+                if self.token:
+                    req.add_header("Authorization", f"Bearer {self.token}")
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if resp.status >= 300:
+                        raise OSError(f"audit sink answered {resp.status}")
+
+            return post
+        if target.startswith(("syslog://", "syslog+tcp://")):
+            import logging.handlers
+            import socket
+
+            url = urlsplit(target)
+            handler = logging.handlers.SysLogHandler(
+                address=(url.hostname or "localhost", url.port or 514),
+                facility=logging.handlers.SysLogHandler.LOG_AUTH,
+                socktype=socket.SOCK_STREAM if url.scheme == "syslog+tcp" else socket.SOCK_DGRAM,
+            )
+            handler.append_nul = False
+
+            def syslog(lines: list[str]) -> None:
+                for line in lines:
+                    record = logging.LogRecord(
+                        "zettel-hub-audit",
+                        logging.INFO,
+                        "",
+                        0,
+                        "zettel-hub-audit: " + line,
+                        (),
+                        None,
+                    )
+                    handler.emit(record)
+
+            return syslog
+        path = Path(target[5:] if target.startswith("file:") else target).expanduser()
+
+        def append(lines: list[str]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, ("\n".join(lines) + "\n").encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        return append
+
+    def put(self, entry: dict) -> None:
+        import queue
+
+        try:
+            self._queue.put_nowait(json.dumps(entry, sort_keys=True, ensure_ascii=False))
+        except queue.Full:
+            self._dropped += 1
+            if self._dropped in (1, 100, 10_000) or self._dropped % 100_000 == 0:
+                logger.error(
+                    "audit sink %s is behind: %d entries not copied", self.target, self._dropped
+                )
+
+    def _run(self) -> None:
+        import queue
+
+        batch: list[str] = []
+        delay = 1.0
+        while True:
+            if not batch:
+                try:
+                    batch.append(self._queue.get(timeout=0.5))
+                except queue.Empty:
+                    if self._stop.is_set():
+                        return
+                    continue
+            while len(batch) < 500:
+                try:
+                    batch.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            try:
+                self._send(batch)
+                batch, delay = [], 1.0
+            except Exception as exc:  # noqa: BLE001 - kept and retried
+                logger.warning(
+                    "audit sink %s failed (%s); retrying in %.0fs", self.target, exc, delay
+                )
+                if self._stop.wait(delay):
+                    logger.error(
+                        "audit sink %s: stopping with %d entries not copied",
+                        self.target,
+                        len(batch) + self._queue.qsize(),
+                    )
+                    return
+                delay = min(delay * 2, 60.0)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Send what is queued (for up to ``timeout`` seconds), then stop."""
+        deadline = time.monotonic() + timeout
+        while not self._queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self._stop.set()
+        self._thread.join(max(0.0, deadline - time.monotonic()) + 0.5)
+
+
 class AuditLog:
     """Append-only JSON lines, each carrying the hash of the one before: a line
-    removed or changed breaks the chain from there on. Without a path the last
-    ``keep`` entries are kept in memory only."""
+    removed or changed breaks the chain from there on. Several server processes
+    may share one file (each entry is appended under the file's lock, after the
+    last one written by any of them). ``sink`` gets a copy of every entry, off
+    the host. Without a path the last ``keep`` entries are kept in memory only."""
 
-    def __init__(self, path: str | os.PathLike | None = None, keep: int = 10_000) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike | None = None,
+        keep: int = 10_000,
+        sink: AuditSink | None = None,
+    ) -> None:
         self.path = Path(path).expanduser() if path else None
+        self.sink = sink
         self._recent: deque[dict] = deque(maxlen=keep)
         self._lock = threading.Lock()
         self._seq, self._prev = 0, ""
-        if self.path is not None and self.path.exists():
-            last = None
-            with self.path.open("rb") as fh:
-                for line in fh:
-                    if line.strip():
-                        last = line
-            if last is not None:
-                entry = json.loads(last)
-                self._seq, self._prev = int(entry["seq"]), str(entry["hash"])
+        self._stamp: Any = None
+
+    def _catch_up(self) -> None:
+        """Continue from the last entry in the file (another process may have written it)."""
+        from zettelkasten_memory.storelock import file_stamp
+
+        stamp = file_stamp(self.path)
+        if stamp == self._stamp:
+            return
+        last = _last_lines(self.path, 1) if stamp is not None else []
+        if last:
+            entry = json.loads(last[0])
+            self._seq, self._prev = int(entry["seq"]), str(entry["hash"])
+        self._stamp = stamp
 
     def record(self, event: str, **fields: Any) -> dict:
         with self._lock:
-            entry = {
-                "seq": self._seq + 1,
-                "at": round(time.time(), 3),
-                "event": event,
-                **{k: v for k, v in fields.items() if v is not None},
-                "prev": self._prev,
-            }
-            entry["hash"] = _entry_hash(self._prev, entry)
             if self.path is not None:
+                from zettelkasten_memory.storelock import file_stamp, store_lock
+
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
+                with store_lock(self.path):
+                    self._catch_up()
+                    entry = self._entry(event, fields)
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    try:
+                        os.write(
+                            fd,
+                            (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode(),
+                        )
+                    finally:
+                        os.close(fd)
+                    self._stamp = file_stamp(self.path)
+            else:
+                entry = self._entry(event, fields)
             self._seq, self._prev = entry["seq"], entry["hash"]
             self._recent.append(entry)
+        if self.sink is not None:
+            self.sink.put(entry)
         if event == "refused":
             logger.warning(
                 "hub refused %s", {k: v for k, v in entry.items() if k not in ("prev", "hash")}
             )
         return entry
 
+    def _entry(self, event: str, fields: dict) -> dict:
+        entry = {
+            "seq": self._seq + 1,
+            "at": round(time.time(), 3),
+            "event": event,
+            **{k: v for k, v in fields.items() if v is not None},
+            "prev": self._prev,
+        }
+        entry["hash"] = _entry_hash(self._prev, entry)
+        return entry
+
     def tail(self, limit: int = 50, agent: str | None = None) -> list[dict]:
-        entries = list(self._recent)
-        if self.path is not None and self.path.exists() and len(entries) < limit:
-            with self.path.open(encoding="utf-8") as fh:
-                entries = [json.loads(line) for line in fh if line.strip()]
+        if self.path is not None and self.path.exists():
+            # every process's entries are in the file; with a filter, look further back
+            lines = _last_lines(self.path, limit if not agent else max(limit * 20, 10_000))
+            entries = [json.loads(line) for line in lines]
+        else:
+            entries = list(self._recent)
         if agent:
             entries = [e for e in entries if agent in (e.get("agent"), e.get("to"))]
         return entries[-limit:]
 
+    def close(self) -> None:
+        if self.sink is not None:
+            self.sink.close()
 
-def verify_audit(path: str | os.PathLike) -> tuple[bool, int, str]:
-    """Check an audit file's chain: (intact, entries checked, what broke)."""
+
+def _copy_entries(path: str | os.PathLike) -> list[dict]:
+    """The audit entries in a sink's copy: JSON lines, possibly behind a syslog prefix."""
+    out = []
+    with Path(path).open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            start = line.find("{")
+            if start < 0:
+                continue
+            try:
+                entry = json.loads(line[start:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict) and "seq" in entry and "hash" in entry:
+                out.append(entry)
+    return out
+
+
+def verify_audit(
+    path: str | os.PathLike, against: str | os.PathLike | None = None
+) -> tuple[bool, int, str]:
+    """Check an audit file's chain: (intact, entries checked, what broke).
+
+    With ``against`` (the copy an ``AuditSink`` kept), every entry of the copy
+    must also be in the file, unchanged: that finds a file rewritten from some
+    line on, or cut short, which the chain alone cannot."""
     prev, seq, n = "", 0, 0
+    hashes: dict[int, str] = {}
     with Path(path).open(encoding="utf-8") as fh:
         for n, line in enumerate((l for l in fh if l.strip()), start=1):
             try:
@@ -292,7 +545,20 @@ def verify_audit(path: str | os.PathLike) -> tuple[bool, int, str]:
             if _entry_hash(prev, entry) != claimed:
                 return False, n - 1, f"entry {n} was changed"
             prev, seq = claimed, entry["seq"]
-    return True, n, ""
+            hashes[seq] = claimed
+    if against is None:
+        return True, n, ""
+    copies = _copy_entries(against)
+    for entry in sorted(copies, key=lambda e: e["seq"]):
+        claimed = entry.pop("hash")
+        if _entry_hash(str(entry.get("prev", "")), entry) != claimed:
+            return False, n, f"copy entry {entry['seq']} does not match its own hash"
+        mine = hashes.get(entry["seq"])
+        if mine is None:
+            return False, n, f"entry {entry['seq']} is in the copy but missing here (cut short)"
+        if mine != claimed:
+            return False, n, f"entry {entry['seq']} differs from the copy (rewritten)"
+    return True, n, f"{len(copies)} entries match the copy"
 
 
 # -- the hub ------------------------------------------------------------------
@@ -301,9 +567,14 @@ def verify_audit(path: str | os.PathLike) -> tuple[bool, int, str]:
 class AgentHub:
     """Registry, mailboxes and delegated tasks for the agents of one server.
 
-    Thread-safe; state is saved to ``state_path`` (atomic replace, encrypted with
-    the memory key when ``encrypt`` says so) after every change. One server
-    process owns the file."""
+    Thread-safe, and safe for several server processes sharing one data
+    directory. State lives in ``state_path`` (a snapshot, encrypted with the
+    memory key when ``encrypt`` says so) plus ``<state_path>.journal``: every
+    change appends one record (encrypted with a key kept inside the encrypted
+    snapshot, bound to its position) instead of rewriting everything, and the
+    journal is folded into a new snapshot from time to time. Each call holds the
+    files' lock and first reads what other processes appended, so they all see
+    one hub: presence, mailboxes and tasks included."""
 
     def __init__(
         self,
@@ -313,6 +584,8 @@ class AgentHub:
         encrypt: bool | str = "auto",
         audit: AuditLog | None = None,
         known_agents: Iterable[str] = (),
+        agent_namespaces: Mapping[str, Iterable[str]] | None = None,
+        federated_namespaces: Mapping[str, str] | None = None,
         max_bytes: int = 65_536,
         inbox_limit: int = 1_000,
         default_ttl: float = 7 * DAY,
@@ -321,24 +594,46 @@ class AgentHub:
     ) -> None:
         self.policy = policy or HubPolicy(None)
         self.state_path = Path(state_path).expanduser() if state_path else None
+        self.journal_path = Path(f"{self.state_path}.journal") if self.state_path else None
         self.encrypt = encrypt
         self.audit = audit or AuditLog(None)
         self.known = set(known_agents)
+        # the namespaces each configured agent's keys are bound to (the "same namespace" rule)
+        self.agent_namespaces = {a: set(ns) for a, ns in (agent_namespaces or {}).items()}
+        self.known |= set(self.agent_namespaces)
+        # federated user -> the namespace it is mapped to (agents named node:<node>/<user>)
+        self.federated_namespaces = dict(federated_namespaces or {})
         self.max_bytes = max_bytes
         self.inbox_limit = inbox_limit
         self.default_ttl = min(default_ttl, max_ttl)
         self.max_ttl = max_ttl
         self.clock = clock
         self._lock = threading.RLock()
+        # notified whenever the state changes (here or, once read, in another process)
+        self.changed = threading.Condition(self._lock)
         self.profiles: dict[str, dict] = {}
         self.messages: dict[str, dict] = {}
         self.tasks: dict[str, dict] = {}
         # "recipient\nsender" -> until when the recipient may answer the sender
         self.contacts: dict[str, float] = {}
-        self.online: dict[str, int] = {}
         self.last_seen: dict[str, float] = {}  # every agent that made a call, registered or not
-        # called with an agent id whenever mail arrives for it (wakes a waiting inbox)
+        # namespaces an agent no key names was seen calling from (a front end's agents)
+        self.homes: dict[str, list[str]] = {}
+        # "agent\nprocess" -> open connections; process -> its last heartbeat
+        self.presence: dict[str, int] = {}
+        self.procs: dict[str, float] = {}
+        self.proc = secrets.token_hex(6)
+        self._dirty: dict[str, set] = {k: set() for k in _KINDS}
+        self._seen_dirty: set[str] = set()
+        self._force = False
+        self._depth = 0
+        self._jid, self._jkey, self._nrec, self._offset = "", None, 0, 0
+        self._snap_stamp: Any = None
+        self._journal_ok = False
+        # called with an agent id whenever mail arrives for it (wakes a waiting inbox), and
+        # with a task id whenever a task changes (wakes whoever waits on it)
         self.on_deliver: Callable[[str], None] | None = None
+        self.on_task_change: Callable[[str], None] | None = None
         self._load()
 
     # -- state ----------------------------------------------------------------
@@ -352,49 +647,297 @@ class AgentHub:
             return crypto.key_configured()
         return False
 
-    def _load(self) -> None:
-        if self.state_path is None or not self.state_path.exists():
-            return
-        from zettelkasten_memory import crypto
+    def _mark(self, kind: str, key: str) -> None:
+        self._dirty[kind].add(key)
 
+    def _load(self) -> None:
+        with self._txn():
+            upgrade = self._snap_stamp is not None and (
+                not self._jid or (self._jkey is None and self._encrypting())
+            )
+            if upgrade:
+                self._compact()  # an older or a plaintext snapshot: rewrite it as it should be
+            self.procs[self.proc] = self.clock()
+            self._mark("procs", self.proc)
+
+    @contextlib.contextmanager
+    def _txn(self) -> Iterator[None]:
+        """Hold the hub (and its files, across processes), read what others wrote, and
+        record what this changed on the way out. Re-entrant."""
+        with self._lock:
+            if self._depth:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            self._depth = 1
+            try:
+                if self.state_path is None:
+                    try:
+                        yield
+                    finally:
+                        self._commit()
+                else:
+                    from zettelkasten_memory.storelock import store_lock
+
+                    with store_lock(self.state_path):
+                        self._sync()
+                        try:
+                            yield
+                        finally:
+                            self._commit()
+            finally:
+                self._depth = 0
+
+    def _sync(self) -> None:
+        from zettelkasten_memory.storelock import file_stamp
+
+        if file_stamp(self.state_path) != self._snap_stamp:
+            self._reload()
+        else:
+            self._read_journal()
+
+    def poll(self) -> bool:
+        """Read what other processes wrote, if anything; True if there was something
+        (cheap when nothing changed: two stat calls)."""
+        if self.state_path is None:
+            return False
+        from zettelkasten_memory.storelock import file_stamp
+
+        snap = file_stamp(self.state_path)
+        journal = file_stamp(self.journal_path)
+        if snap == self._snap_stamp and journal is not None and journal[1] == self._offset:
+            return False
+        with self._txn():
+            pass
+        return True
+
+    def _reload(self) -> None:
+        """Read the snapshot and its journal from the start (first load, or another
+        process folded the journal into a new snapshot)."""
+        from zettelkasten_memory import crypto
+        from zettelkasten_memory.storelock import file_stamp
+
+        before = set(self.messages)
+        stamps = {t: task["updated_at"] for t, task in self.tasks.items()}
+        seen = dict(self.last_seen)
+        stamp = file_stamp(self.state_path)
+        if stamp is None:
+            self._snap_stamp, self._jid, self._jkey, self._journal_ok = None, "", None, False
+            return
         blob = self.state_path.read_bytes()
         if crypto.is_encrypted(blob):
             blob = crypto.decrypt_bytes(blob)
         elif self.encrypt is True:
             raise HubError(f"{self.state_path} is not encrypted, but encryption is required")
         state = json.loads(blob)
-        if state.get("v") != 1:
+        if state.get("v") not in (1, 2):
             raise HubError(f"{self.state_path}: unknown hub state version {state.get('v')}")
-        self.profiles = state.get("profiles", {})
-        self.messages = state.get("messages", {})
-        self.tasks = state.get("tasks", {})
-        self.contacts = state.get("contacts", {})
-        self.last_seen = state.get("last_seen", {})
+        for kind in _KINDS:
+            setattr(self, kind, state.get(kind, {}))
+        for agent, at in seen.items():
+            if at > self.last_seen.get(agent, 0.0):
+                self.last_seen[agent] = at
+        self._jid = state.get("jid", "") if state.get("v") == 2 else ""
+        self._jkey = bytes.fromhex(state["jkey"]) if state.get("jkey") else None
+        self._snap_stamp, self._offset, self._nrec, self._journal_ok = stamp, 0, 0, False
+        if self._jid:
+            self._read_journal(wake=False)
+        for mid in set(self.messages) - before:
+            self._woke_mail(self.messages[mid]["to"])
+        for tid, task in self.tasks.items():
+            if stamps.get(tid) != task["updated_at"]:
+                self._woke_task(tid)
 
-    def _save(self) -> None:
+    def _aad(self, n: int) -> bytes:
+        return f"zettel-hub-journal\n{self._jid}\n{n}".encode()
+
+    def _seal(self, record: dict, n: int) -> dict:
+        body = json.dumps(record, ensure_ascii=False).encode()
+        if self._jkey is None:
+            return {"n": n, "r": record}
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        nonce = os.urandom(12)
+        sealed = nonce + AESGCM(self._jkey).encrypt(nonce, body, self._aad(n))
+        return {"n": n, "e": base64.b64encode(sealed).decode()}
+
+    def _open(self, entry: dict, n: int) -> dict:
+        if "e" in entry:
+            if self._jkey is None:
+                raise HubError(f"{self.journal_path}: an encrypted record, but no journal key")
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+            sealed = base64.b64decode(entry["e"])
+            try:
+                body = AESGCM(self._jkey).decrypt(sealed[:12], sealed[12:], self._aad(n))
+            except InvalidTag:
+                raise HubError(f"{self.journal_path}: record {n} was altered or moved") from None
+            return json.loads(body)
+        if self._jkey is not None:
+            raise HubError(f"{self.journal_path}: a plaintext record in an encrypted journal")
+        return entry["r"]
+
+    def _read_journal(self, wake: bool = True) -> None:
+        if not self._jid:
+            return
+        try:
+            fh = self.journal_path.open("rb")
+        except FileNotFoundError:
+            self._journal_ok = False
+            return
+        with fh:
+            if self._offset == 0:
+                header = fh.readline()
+                try:
+                    ok = header.endswith(b"\n") and json.loads(header).get("jid") == self._jid
+                except ValueError:
+                    ok = False
+                self._journal_ok = ok
+                if not ok:  # left from before the last snapshot: its records are in it
+                    return
+                self._offset = len(header)
+            fh.seek(self._offset)
+            data = fh.read()
+        for raw in data.split(b"\n")[:-1]:  # a last line without newline: a crashed write
+            self._offset += len(raw) + 1
+            if not raw.strip():
+                continue
+            entry = json.loads(raw)
+            n = int(entry.get("n", 0))
+            if n != self._nrec + 1:
+                raise HubError(f"{self.journal_path}: record {n} where {self._nrec + 1} belongs")
+            self._apply(self._open(entry, n), wake)
+            self._nrec = n
+
+    def _apply(self, record: dict, wake: bool = True) -> None:
+        for kind, items in (record.get("set") or {}).items():
+            if kind not in _KINDS:
+                continue
+            store = getattr(self, kind)
+            for key, value in items.items():
+                if kind == "messages" and key not in store and wake:
+                    self._woke_mail(value["to"])
+                if kind == "last_seen":
+                    value = max(value, store.get(key, 0.0))
+                store[key] = value
+                if kind == "tasks" and wake:
+                    self._woke_task(key)
+        for kind, keys in (record.get("del") or {}).items():
+            if kind in _KINDS:
+                store = getattr(self, kind)
+                for key in keys:
+                    store.pop(key, None)
+        self.changed.notify_all()
+
+    def _woke_mail(self, agent: str) -> None:
+        if self.on_deliver is not None:
+            try:
+                self.on_deliver(agent)
+            except Exception:  # noqa: BLE001 - a failed wake-up only delays delivery
+                logger.exception("waking %s's inbox failed", agent)
+
+    def _woke_task(self, task_id: str) -> None:
+        if self.on_task_change is not None:
+            try:
+                self.on_task_change(task_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("waking whoever waits on %s failed", task_id)
+
+    def _changes(self) -> dict | None:
+        if self._force:
+            self._dirty["last_seen"] |= self._seen_dirty
+            self._seen_dirty.clear()
+            self._force = False
+        if not any(self._dirty.values()):
+            return None
+        self._dirty["last_seen"] |= self._seen_dirty
+        self._seen_dirty.clear()
+        sets: dict[str, dict] = {}
+        dels: dict[str, list] = {}
+        for kind in _KINDS:
+            store = getattr(self, kind)
+            for key in self._dirty[kind]:
+                if key in store:
+                    sets.setdefault(kind, {})[key] = store[key]
+                else:
+                    dels.setdefault(kind, []).append(key)
+            self._dirty[kind].clear()
+        for tid in sets.get("tasks", {}):
+            self._woke_task(tid)
+        return {"set": sets, "del": dels}
+
+    def _commit(self) -> None:
+        record = self._changes()
+        if record is None:
+            return
+        self.changed.notify_all()
         if self.state_path is None:
             return
-        from zettelkasten_memory import crypto
-        from zettelkasten_memory.storelock import atomic_write
+        if not self._journal_ok or not self._jid or (self._jkey is None and self._encrypting()):
+            self._compact()
+            return
+        size = self.journal_path.stat().st_size
+        if size != self._offset:  # the torn end of a write that crashed
+            os.truncate(self.journal_path, self._offset)
+        n = self._nrec + 1
+        line = (json.dumps(self._seal(record, n), ensure_ascii=False) + "\n").encode()
+        fd = os.open(self.journal_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._offset += len(line)
+        self._nrec = n
+        if self._nrec >= COMPACT_RECORDS or self._offset >= COMPACT_BYTES:
+            self._compact()
 
-        blob = json.dumps(
-            {
-                "v": 1,
-                "profiles": self.profiles,
-                "messages": self.messages,
-                "tasks": self.tasks,
-                "contacts": self.contacts,
-                "last_seen": self.last_seen,
-            },
-            ensure_ascii=False,
-        ).encode()
-        if self._encrypting():
+    def _compact(self) -> None:
+        """Write everything as a new snapshot with a new, empty journal."""
+        from zettelkasten_memory import crypto
+        from zettelkasten_memory.storelock import atomic_write, file_stamp
+
+        encrypting = self._encrypting()
+        jid, jkey = secrets.token_hex(8), (os.urandom(32) if encrypting else None)
+        state = {"v": 2, "jid": jid, "jkey": jkey.hex() if jkey else None}
+        state.update({kind: getattr(self, kind) for kind in _KINDS})
+        blob = json.dumps(state, ensure_ascii=False).encode()
+        if encrypting:
             blob = crypto.encrypt_bytes(blob)
         atomic_write(self.state_path, blob)
-        try:
-            os.chmod(self.state_path, 0o600)
-        except OSError:  # pragma: no cover - e.g. a filesystem without modes
-            pass
+        header = (json.dumps({"v": 2, "jid": jid}) + "\n").encode()
+        atomic_write(self.journal_path, header)
+        for path in (self.state_path, self.journal_path):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:  # pragma: no cover - e.g. a filesystem without modes
+                pass
+        self._jid, self._jkey, self._nrec, self._offset = jid, jkey, 0, len(header)
+        self._snap_stamp, self._journal_ok = file_stamp(self.state_path), True
+        for kind in _KINDS:
+            self._dirty[kind].clear()
+        self._seen_dirty.clear()
+
+    def flush(self) -> None:
+        """Heartbeat this process (presence) and save when agents were last seen."""
+        with self._txn():
+            self.procs[self.proc] = self.clock()
+            self._mark("procs", self.proc)
+            self._force = True
+
+    def close(self) -> None:
+        """This process stops serving: its connections are no longer anyone's presence."""
+        with self._txn():
+            for key in [k for k in self.presence if k.endswith("\n" + self.proc)]:
+                del self.presence[key]
+                self._mark("presence", key)
+            self.procs.pop(self.proc, None)
+            self._mark("procs", self.proc)
+            self._force = True
 
     def _size(self, *values: Any) -> int:
         return len(json.dumps(values, ensure_ascii=False, default=str).encode())
@@ -420,12 +963,13 @@ class AgentHub:
         return HubError(reason)
 
     def expire(self) -> int:
-        """Drop expired mail, expire overdue tasks, forget finished ones; returns how
-        many things changed."""
-        with self._lock:
+        """Drop expired mail, expire overdue tasks, forget finished ones and the presence
+        of processes that stopped without saying so; returns how many things changed."""
+        with self._txn():
             now, changed = self.clock(), 0
             for mid in [m for m, msg in self.messages.items() if msg["expires_at"] <= now]:
                 del self.messages[mid]
+                self._mark("messages", mid)
                 changed += 1
             for task in list(self.tasks.values()):
                 if task["status"] in ACTIVE and task["expires_at"] <= now:
@@ -437,37 +981,80 @@ class AgentHub:
                 if task["status"] in TERMINAL and task["updated_at"] + self.max_ttl <= now
             ]:
                 del self.tasks[tid]
+                self._mark("tasks", tid)
                 changed += 1
             for key in [k for k, until in self.contacts.items() if until <= now]:
                 del self.contacts[key]
+                self._mark("contacts", key)
                 changed += 1
-            if changed:
-                self._save()
+            for proc in [
+                p
+                for p, beat in self.procs.items()
+                if p != self.proc and now - beat > PRESENCE_STALE
+            ]:
+                del self.procs[proc]
+                self._mark("procs", proc)
+                for key in [k for k in self.presence if k.endswith("\n" + proc)]:
+                    del self.presence[key]
+                    self._mark("presence", key)
+                changed += 1
             return changed
 
     # -- presence ---------------------------------------------------------------
 
     def connected(self, agent: str) -> None:
-        with self._lock:
-            self.online[agent] = self.online.get(agent, 0) + 1
+        with self._txn():
+            key = f"{agent}\n{self.proc}"
+            self.presence[key] = self.presence.get(key, 0) + 1
+            self._mark("presence", key)
+            self.procs[self.proc] = self.clock()
+            self._mark("procs", self.proc)
             self._touch(agent)
 
     def disconnected(self, agent: str) -> None:
-        with self._lock:
-            left = self.online.get(agent, 0) - 1
+        with self._txn():
+            key = f"{agent}\n{self.proc}"
+            left = self.presence.get(key, 0) - 1
             if left > 0:
-                self.online[agent] = left
+                self.presence[key] = left
             else:
-                self.online.pop(agent, None)
+                self.presence.pop(key, None)
+            self._mark("presence", key)
             self._touch(agent)
 
+    def online(self) -> set[str]:
+        """The agents with an open connection to a live server process."""
+        with self._txn():
+            now = self.clock()
+            alive = {
+                p
+                for p, beat in self.procs.items()
+                if p == self.proc or now - beat <= PRESENCE_STALE
+            }
+            return {
+                key.split("\n", 1)[0]
+                for key, count in self.presence.items()
+                if count > 0 and key.split("\n", 1)[1] in alive
+            }
+
     def seen(self, agent: str) -> None:
-        """The agent made a call (kept in memory; saved with the next change)."""
+        """The agent made a call (saved with the next change or heartbeat)."""
         with self._lock:
             self._touch(agent)
 
     def _touch(self, agent: str) -> None:
         self.last_seen[agent] = self.clock()
+        self._seen_dirty.add(agent)
+
+    def namespaces_of(self, agent: str) -> set[str]:
+        """The namespaces ``agent`` belongs to: its keys', the one its federated user is
+        mapped to, or those a front end called for it from."""
+        if agent in self.agent_namespaces:
+            return self.agent_namespaces[agent]
+        if agent.startswith("node:") and "/" in agent:
+            ns = self.federated_namespaces.get(agent.split("/", 1)[1])
+            return {ns} if ns else set()
+        return set(self.homes.get(agent, ()))
 
     # -- delivery ---------------------------------------------------------------
 
@@ -491,18 +1078,19 @@ class AgentHub:
             **{k: v for k, v in fields.items() if v is not None},
         }
         self.messages[msg["id"]] = msg
+        self._mark("messages", msg["id"])
         # whoever got mail may answer its sender for as long as that mail could be read
         key = f"{to}\n{sender}"
         self.contacts[key] = max(self.contacts.get(key, 0.0), now + self.max_ttl)
-        if self.on_deliver is not None:
-            try:
-                self.on_deliver(to)
-            except Exception:  # noqa: BLE001 - a failed wake-up only delays delivery
-                logger.exception("waking %s's inbox failed", to)
+        self._mark("contacts", key)
+        self._woke_mail(to)
         return msg
 
     def _may(self, sender: str, to: str, kind: str) -> bool:
-        if self.policy.allows(sender, to, kind):
+        def same_namespace() -> bool:
+            return bool(self.namespaces_of(sender) & self.namespaces_of(to))
+
+        if self.policy.allows(sender, to, kind, same_namespace):
             return True
         # an answer to whoever wrote is always allowed
         return kind == "message" and self.contacts.get(f"{sender}\n{to}", 0.0) > self.clock()
@@ -536,9 +1124,14 @@ class AgentHub:
         }.get(tool)
         if handler is None:
             raise HubError(f"no hub tool {tool!r}")
-        self.expire()
-        with self._lock:
+        with self._txn():
+            self.expire()
             self._touch(agent)
+            if namespace and agent not in self.agent_namespaces and not agent.startswith("node:"):
+                homes = self.homes.setdefault(agent, [])
+                if namespace not in homes:  # a front end's agent: where it was called from
+                    homes.append(namespace)
+                    self._mark("homes", agent)
             return handler()
 
     def register(self, agent: str, params: dict) -> dict:
@@ -552,15 +1145,15 @@ class AgentHub:
         first = agent not in self.profiles
         profile = self.profiles.setdefault(agent, {"registered_at": now})
         profile.update(description=description, skills=skills, metadata=metadata, updated_at=now)
-        self._save()
+        self._mark("profiles", agent)
         self.audit.record("register", agent=agent, skills=len(skills), first=first or None)
         return self._view_agent(agent)
 
-    def _view_agent(self, agent: str) -> dict:
+    def _view_agent(self, agent: str, online: set[str] | None = None) -> dict:
         profile = self.profiles.get(agent, {})
         return {
             "agent": agent,
-            "online": agent in self.online,
+            "online": agent in (self.online() if online is None else online),
             "last_seen": self.last_seen.get(agent),
             "registered": agent in self.profiles,
             "description": profile.get("description", ""),
@@ -571,7 +1164,8 @@ class AgentHub:
     def list_agents(self, agent: str, params: dict) -> dict:
         skill = _str(params, "skill")
         online_only = bool(params.get("online_only", False))
-        names = self.known | set(self.profiles) | set(self.online)
+        online = self.online()
+        names = self.known | set(self.profiles) | online
         visible = [
             n
             for n in sorted(names)
@@ -579,7 +1173,7 @@ class AgentHub:
         ]
         agents = []
         for name in visible:
-            view = self._view_agent(name)
+            view = self._view_agent(name, online)
             if skill and not any(
                 fnmatch.fnmatchcase(s.lower(), skill.lower()) for s in view["skills"]
             ):
@@ -612,12 +1206,18 @@ class AgentHub:
             reply_to=reply_to,
             expires_at=self._ttl(params),
         )
-        self._save()
         self.audit.record("send", agent=agent, to=to, id=msg["id"], bytes=size)
         return {"message_id": msg["id"], "expires_at": msg["expires_at"]}
 
+    def has_mail(self, agent: str, kind: str | None = None) -> bool:
+        with self._txn():
+            return any(
+                m["to"] == agent and (kind is None or m["kind"] == kind)
+                for m in self.messages.values()
+            )
+
     def pending(self, agent: str) -> int:
-        with self._lock:
+        with self._txn():
             return sum(1 for m in self.messages.values() if m["to"] == agent)
 
     def inbox(self, agent: str, params: dict) -> dict:
@@ -634,10 +1234,10 @@ class AgentHub:
         now, out = self.clock(), []
         for msg in mine[:limit]:
             first = "delivered_at" not in msg
-            msg.setdefault("delivered_at", now)
+            if first:
+                msg["delivered_at"] = now
+                self._mark("messages", msg["id"])
             out.append({k: v for k, v in msg.items() if k != "to"} | {"new": first})
-        if any(m["new"] for m in out):
-            self._save()
         return {"messages": out, "more": max(0, len(mine) - limit)}
 
     def ack(self, agent: str, params: dict) -> dict:
@@ -645,8 +1245,8 @@ class AgentHub:
         gone = [i for i in ids if self.messages.get(i, {}).get("to") == agent]
         for mid in gone:
             del self.messages[mid]
+            self._mark("messages", mid)
         if gone:
-            self._save()
             self.audit.record("ack", agent=agent, count=len(gone))
         return {"acked": len(gone), "unknown": len(ids) - len(gone)}
 
@@ -760,9 +1360,10 @@ class AgentHub:
             agent, to, "task", task_id=task["id"], body=what, subject=None, expires_at=expires_at
         )
         self.tasks[task["id"]] = task
+        self._mark("tasks", task["id"])
         if parent_id:
             self.tasks[parent_id]["subtasks"].append(task["id"])
-        self._save()
+            self._mark("tasks", parent_id)
         self.audit.record(
             "delegate",
             agent=agent,
@@ -806,6 +1407,7 @@ class AgentHub:
         if note is not None:
             task["note"] = note
         task["history"].append({"status": status, "at": now, "by": by})
+        self._mark("tasks", task["id"])
         self.audit.record(
             "task_" + status if status in ("expired", "cancelled") else "task_update",
             agent=by,
@@ -852,7 +1454,7 @@ class AgentHub:
                 "task_update", agent=agent, task_id=task["id"], status=status, to=task["from"]
             )
             self._notify(task, "task_update", task["from"], agent)
-        self._save()
+        self._mark("tasks", task["id"])
         return self._view_task(task)
 
     def task_status(self, agent: str, params: dict) -> dict:
@@ -912,7 +1514,6 @@ class AgentHub:
         if task["status"] not in ACTIVE:
             raise HubError(f"the task is already {task['status']}")
         self._finish(task, "cancelled", agent, _str(params, "note", limit=2_000))
-        self._save()
         return self._view_task(task)
 
     def audit_tail(self, agent: str, params: dict, admin: bool) -> dict:
@@ -925,8 +1526,8 @@ class AgentHub:
 
     def grant_namespace(self, agent: str, task_id: Any, tool: str) -> str:
         """The namespace ``agent`` may use ``tool`` on for ``task_id``; raises HubError."""
-        self.expire()
-        with self._lock:
+        with self._txn():
+            self.expire()
             task = self.tasks.get(task_id) if isinstance(task_id, str) else None
             if task is None or task["to"] != agent:
                 raise self._refuse(
@@ -963,8 +1564,8 @@ class AgentHub:
     def external_delegate(self, sender: str, task: dict, path: list[str]) -> dict:
         """A task forwarded by a federated node (verified by the server) for a local
         agent. ``sender`` is ``node:<node>/<user>``; no memory is granted."""
-        self.expire()
-        with self._lock:
+        with self._txn():
+            self.expire()
             to = _agent_name(task.get("to"))
             what = _str(task, "task", required=True, limit=10_000)
             if not self._known(to):
@@ -1007,15 +1608,15 @@ class AgentHub:
                 expires_at=expires_at,
             )
             self.tasks[record["id"]] = record
-            self._save()
+            self._mark("tasks", record["id"])
             self.audit.record(
                 "delegate", agent=sender, to=to, task_id=record["id"], path=list(path), bytes=size
             )
             return {"task_id": record["id"], "status": "pending", "expires_at": expires_at}
 
     def external_status(self, sender: str, task_id: Any) -> dict:
-        self.expire()
-        with self._lock:
+        with self._txn():
+            self.expire()
             return self._view_task(self._task_for(sender, {"task_id": task_id}, "task_status"))
 
 
@@ -1148,9 +1749,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     check = sub.add_parser("verify-audit", help="check an audit log's hash chain")
     check.add_argument("file")
+    check.add_argument(
+        "--against", metavar="COPY", help="the copy an audit sink kept: the file must hold it all"
+    )
     args = parser.parse_args(argv)
-    ok, n, why = verify_audit(args.file)
-    print(f"intact: {n} entries" if ok else f"BROKEN after {n} good entries: {why}")
+    ok, n, why = verify_audit(args.file, args.against)
+    if ok:
+        print(f"intact: {n} entries" + (f"; {why}" if why else ""))
+    else:
+        print(f"BROKEN after {n} good entries: {why}")
     return 0 if ok else 1
 
 

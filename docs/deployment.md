@@ -237,27 +237,43 @@ task, default 3, at most 8), and no agent appears twice. Everybody up the chain
 can follow the sub-tasks, and ending or cancelling a task cancels what was
 delegated from it.
 
-**Who may contact whom.** Without a policy every agent of the server may
-message and delegate to every other. The server logs a warning about that when
-it serves more than one namespace. `ZETTEL_SMCP_HUB_POLICY` takes JSON, or the
-path to a JSON file:
+**Who may contact whom.** On a server with one namespace every agent may
+message and delegate to every other. On a server with several namespaces the
+default is `same-namespace`: an agent sees and reaches only agents that share a
+namespace with it (its keys' namespaces; for a federated user, the namespace
+`ZETTEL_SMCP_FEDERATION_USERS` maps it to; for a front end's agent, the
+namespaces the front end called for it from). Agents in other namespaces do not
+even appear in `agent_list`. `ZETTEL_SMCP_HUB_POLICY` changes that: `open`
+(everyone, with a warning in the log), `same-namespace`, or JSON (inline or a
+file path):
 
 ```json
 {"groups": {"team": ["laptop-claude", "researcher"]},
+ "same_namespace": true,
  "rules": [{"from": "@team", "to": "@team", "allow": ["message", "delegate"]},
            {"from": "*", "to": "build-bot", "allow": ["message"]}]}
 ```
 
-A pattern is a name, a glob (`build-*`) or `@group`. An agent may always answer
-whoever wrote to it, and `agent_list` shows only the agents a caller may reach.
-The server refuses to start with a policy it cannot read.
+A pattern is a name, a glob (`build-*`) or `@group`. A JSON policy allows only
+what its rules say, plus sharing a namespace when `same_namespace` is true. An
+agent may always answer whoever wrote to it, and `agent_list` shows only the
+agents a caller may reach. The server refuses to start with a policy it cannot
+read.
+
+Upgrading from 0.13: a server with several namespaces and no policy used to let
+every agent reach every other. Set `ZETTEL_SMCP_HUB_POLICY=open` to keep that.
 
 **What is kept, and where.** Messages stay until acknowledged or expired
 (`ttl_seconds`, default 7 days, at most `ZETTEL_SMCP_HUB_MAX_TTL`). A full inbox
 (`ZETTEL_SMCP_HUB_INBOX_LIMIT`, default 1,000) refuses new mail rather than
 dropping old. Messages and results are at most `ZETTEL_SMCP_HUB_MAX_BYTES`
-(64 KiB). The hub's state goes to `memory.bin.hub` next to the store,
-encrypted with the memory key. Every hub event, refusals included, is appended
+(64 KiB). The hub's state goes to `memory.bin.hub` (a snapshot) and
+`memory.bin.hub.journal` next to the store. Each change appends one record to
+the journal rather than rewriting everything, and the journal is folded into a
+new snapshot every 2,000 records. Both are encrypted with the memory key. Each
+journal record is sealed with a key kept inside the encrypted snapshot and bound
+to its position, so a record that was altered, moved or removed is refused when
+the hub starts. Every hub event, refusals included, is appended
 to `memory.bin.hub.audit.jsonl`: who, what, to whom, sizes and statuses, never
 a message body. Each line carries the hash of the one before, so a removed or
 changed line shows:
@@ -267,15 +283,57 @@ docker compose exec zettel python -m zettelkasten_memory.adapters.smcp_hub \
   verify-audit /data/memory.bin.hub.audit.jsonl          # "intact: 1,204 entries"
 ```
 
+**A copy of the audit log off the host.** The chain cannot show that someone
+with write access rewrote the file from some line on, or cut it short. A copy
+kept elsewhere can. `ZETTEL_SMCP_HUB_AUDIT_SINK` sends every entry, as it is
+written, to one of:
+
+| Sink | Example |
+|---|---|
+| a file on another disk or mount (an append-only file, a WORM share) | `file:/mnt/audit/zettel-hub.jsonl` |
+| a syslog collector, UDP or TCP | `syslog://logs.internal:514`, `syslog+tcp://logs.internal:6514` |
+| an HTTPS collector (batches of JSON lines; `Authorization: Bearer $ZETTEL_SMCP_HUB_AUDIT_SINK_TOKEN` when set) | `https://audit.internal/ingest` |
+
+Entries go out from a background thread, so a slow sink never holds up a call.
+While a sink is down, entries are retried and kept, up to 100,000. Then check
+the log against the copy (syslog prefixes are skipped):
+
+```bash
+python -m zettelkasten_memory.adapters.smcp_hub verify-audit memory.bin.hub.audit.jsonl \
+  --against /mnt/audit/zettel-hub.jsonl     # "intact: 1,204 entries; 1,204 entries match the copy"
+```
+
+An entry in the copy that is missing from the log, or differs from it, is
+reported as cut short or rewritten.
+
 **Waiting for mail.** `agent_inbox wait=N` (at most 25 seconds) answers as
-soon as mail arrives. A client is one request at a time, so an agent that
-listens while it works opens a second connection for listening.
+soon as mail arrives. Over SMCP 4.0 a waiting call does not hold up the
+connection: the client can search, store and send on the same session while
+its inbox waits, because each answer names the request it answers. Each
+connection can have up to 16 calls waiting at once. A version 3 client still
+gets its answers in order, so there a waiting inbox waits in line.
 
 **From another node.** A federated peer
 ([guide](guide.md#a2a-federation-receiver)) can forward a task to one of the
 hub's agents (`{"type": "agent", "to": "researcher", "task": "..."}`) and ask
 how it is going (`{"type": "agent_status", "task_id": ...}`). The sender
-appears as `node:<node id>/<user>`, which policy rules can name.
+appears as `node:<node id>/<user>`, which policy rules can name. The A2A
+protocol has no way to send an update back to the sender, since forwarding to
+the origin would be a loop in the delegation chain. So the sender waits instead
+of polling: `"wait": 20` on an `agent` task holds the answer until the task is
+finished (or 25 seconds at most), and on `agent_status` until the task changes
+after `"after"` (the `updated_at` the sender last saw).
+
+**Several server processes.** Processes started with the same `--persist`
+file share one store, one hub and one set of used federation proofs. Each call
+holds the files' lock and first reads what the others wrote. Presence is the
+union of their connections; a process that dies without shutting down drops
+out after two minutes. An inbox waiting on one process wakes, within half a
+second, for mail delivered through another. Run them behind a load balancer on
+different ports, or on one port with `ZETTEL_SMCP_REUSE_PORT=1` (Linux, BSD).
+Give them one `ZETTEL_SMCP_JWT_SECRET` so a session token from one is valid on
+the others. The processes must share a local filesystem: they coordinate with
+file locks, which network filesystems do not reliably provide.
 
 ## Behind a firewall: through a DMZ host
 
@@ -380,7 +438,8 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
 | hub names from keys | an agent posing as another to send, read mail or take over a task | a compromised agent acting as itself |
 | hub policy | agents contacting agents they should not | spam between agents the policy allows (inbox and size limits cap it) |
 | task grants | an assignee keeping access after the task, widening it down a chain, or deleting | what an assignee does with what it read while the task was open |
-| hub audit chain | a line of the audit log quietly removed or changed | someone rewriting the whole file from that line on (copy it off the host to keep it) |
+| hub audit chain | a line of the audit log quietly removed or changed | someone rewriting the whole file from that line on, unless a copy goes off the host |
+| hub audit sink | the log rewritten or cut short on the host (`verify-audit --against`) | someone who can also write where the copy goes |
 | encryption at rest | a copied volume or backup | someone with the memory key and the volume |
 | TLS (Caddy) | connection metadata on the wire; scanners on the open port | nothing more: trust comes from the pinned key |
 | `ZETTEL_ALLOW_FROM` / firewall | unknown networks reaching the port | anyone inside an allowed range |
@@ -393,7 +452,8 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
   Connections are logged with the peer address, and refused handshakes,
   refused messages and failed authentications are logged too.
 - **Backups:** the `zettel-data` volume (`memory.bin` and, with the hub,
-  `memory.bin.hub`, both encrypted, the hub's audit log, and `server.key`)
+  `memory.bin.hub` and `memory.bin.hub.journal`, all encrypted, the hub's audit
+  log, and `server.key`)
   plus `ZETTEL_MEMORY_KEY`, stored apart from each other.
   Restoring the server key keeps every agent's pin valid; losing it means a
   new key and re-pinning every agent.
@@ -404,6 +464,6 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
   old entry.
 - **Restarts:** SIGTERM saves what reads changed, then exits. Agents reconnect
   on their next request.
-- **Limits:** one server process with one store file, so there is no
-  high-availability pair. The store is designed for tens of thousands of
+- **Limits:** several server processes may share one store, on one host
+  (or one local filesystem). There is no high-availability pair across hosts. The store is designed for tens of thousands of
   memories per namespace (see [Store size](guide.md#store-size-max_zettels-default-20000)).

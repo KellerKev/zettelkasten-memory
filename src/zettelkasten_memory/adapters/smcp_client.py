@@ -163,10 +163,11 @@ def json_schema(params: dict[str, Any]) -> dict[str, Any]:
 
 
 class SMCPClient:
-    """One SMCP 4.0 session to one node. Requests go one at a time (the server
-    answers in order); the session token is renewed before it expires, and a
-    dropped connection is re-opened before the next request (a request already
-    sent is never repeated)."""
+    """One SMCP 4.0 session to one node. Several requests may be in flight at once
+    (an inbox waiting for mail does not hold up a search): each answer names the
+    request it answers, and one reader hands it to whoever waits for it. The
+    session token is renewed before it expires, and a dropped connection is
+    re-opened before the next request (a request already sent is never repeated)."""
 
     def __init__(
         self,
@@ -202,7 +203,10 @@ class SMCPClient:
         self._proof: dict[str, str] = {}
         self._token: str | None = None
         self._token_expires = 0.0
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()  # (re)connecting and authenticating
+        self._send_lock = asyncio.Lock()  # frames are sealed in the order they are sent
+        self._pending: dict[str, asyncio.Future] = {}  # request id -> its answer, oldest first
+        self._reader: asyncio.Task | None = None
         self.server_key: str | None = None
         self.node_id: str | None = None
 
@@ -234,6 +238,7 @@ class SMCPClient:
             self._session, self._proof = session, hs.proof(session)
             self.server_key, self.node_id = session.server_key, session.node_id
             self._token = None
+            self._reader = asyncio.ensure_future(self._read(self._ws, session))
             await self._auth()
         except BaseException:
             await self.close()  # a half-open session is of no use to anyone
@@ -241,10 +246,15 @@ class SMCPClient:
         return self
 
     async def close(self) -> None:
-        if self._ws is not None:
-            await self._ws.close()
+        ws, reader = self._ws, self._reader
         self._ws = self._session = None
+        self._reader = None
         self._token = None
+        if reader is not None and reader is not asyncio.current_task():
+            reader.cancel()
+        if ws is not None:
+            await ws.close()
+        self._fail_pending(SMCPError("the connection was closed"))
 
     async def __aenter__(self) -> "SMCPClient":
         return await self.connect()
@@ -259,23 +269,69 @@ class SMCPClient:
 
         return self._ws.state is State.OPEN
 
+    def _fail_pending(self, exc: Exception) -> None:
+        pending, self._pending = self._pending, {}
+        for fut in pending.values():
+            if not fut.done():
+                fut.set_exception(exc)
+
+    async def _read(self, ws, session: v4.Session) -> None:
+        """Hand each answer to the request it names (or, from a server that does not
+        name it, to the oldest one: such a server answers in order)."""
+        try:
+            async for frame in ws:
+                raw = json.loads(frame)
+                if not raw.get("encrypted"):  # refused outside the session; it closes
+                    raise SMCPError(str((raw.get("payload") or {}).get("error") or raw))
+                try:
+                    _rid, rtype, rpayload = session.unwrap(raw)
+                except v4.V4Error as exc:
+                    raise SMCPError(str(exc)) from exc
+                rid = rpayload.get("request_id") if isinstance(rpayload, dict) else None
+                fut = self._pending.pop(rid, None) if isinstance(rid, str) else None
+                if fut is None and self._pending and not isinstance(rid, str):
+                    fut = self._pending.pop(next(iter(self._pending)))
+                if fut is not None and not fut.done():
+                    fut.set_result((rtype, rpayload))
+            raise SMCPError("the server closed the connection")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - every waiting request learns why
+            error = exc if isinstance(exc, SMCPError) else SMCPError(f"connection lost: {exc}")
+            if self._ws is ws:
+                self._ws = self._session = None
+                self._token = None
+                try:
+                    await ws.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._fail_pending(error)
+
     async def _request(
         self, msg_type: str, payload: dict[str, Any], extra_wait: float = 0.0
     ) -> dict[str, Any]:
-        assert self._session is not None and self._ws is not None
-        payload = dict(payload)
-        if self._session.send_seq == 0:
-            payload.update(self._proof)  # the client key's proof rides on the first message
-        await self._ws.send(json.dumps(self._session.wrap(msg_type, payload)))
-        raw = json.loads(await asyncio.wait_for(self._ws.recv(), self.timeout + extra_wait))
-        if not raw.get("encrypted"):  # refused before or outside the session; it closes
-            await self.close()
-            raise SMCPError(str((raw.get("payload") or {}).get("error") or raw))
+        session, ws = self._session, self._ws
+        if session is None or ws is None:
+            raise SMCPError("not connected")
+        loop = asyncio.get_running_loop()
+        async with self._send_lock:
+            payload = dict(payload)
+            if session.send_seq == 0:
+                payload.update(self._proof)  # the client key's proof rides on the first message
+            envelope = session.wrap(msg_type, payload)
+            rid = envelope["id"]
+            fut = self._pending[rid] = loop.create_future()
+            try:
+                await ws.send(json.dumps(envelope))
+            except Exception as exc:
+                self._pending.pop(rid, None)
+                raise SMCPError(f"could not send: {exc}") from exc
         try:
-            _rid, rtype, rpayload = self._session.unwrap(raw)
-        except v4.V4Error as exc:
-            await self.close()
-            raise SMCPError(str(exc)) from exc
+            rtype, rpayload = await asyncio.wait_for(fut, self.timeout + extra_wait)
+        except asyncio.TimeoutError:
+            raise SMCPError(f"no answer within {self.timeout + extra_wait:.0f}s") from None
+        finally:
+            self._pending.pop(rid, None)
         if rtype == "error":
             raise SMCPError(str(rpayload.get("error") or rpayload))
         return rpayload
@@ -288,24 +344,31 @@ class SMCPClient:
         self._token = reply["token"]
         self._token_expires = time.time() + float(reply.get("expires_in") or 3600)
 
-    async def _ready(self) -> None:
-        if not self._open():
-            await self.connect()
-        elif not self._token or time.time() > self._token_expires - TOKEN_MARGIN:
-            await self._auth()
+    async def _ready(self) -> str:
+        async with self._lock:
+            if not self._open():
+                await self.connect()
+            elif not self._token or time.time() > self._token_expires - TOKEN_MARGIN:
+                await self._auth()
+            assert self._token is not None
+            return self._token
 
     async def _authed(
         self, msg_type: str, payload: dict[str, Any], extra_wait: float = 0.0
     ) -> dict[str, Any]:
-        async with self._lock:
-            await self._ready()
-            try:
-                return await self._request(msg_type, {**payload, "token": self._token}, extra_wait)
-            except SMCPError as exc:
-                if "Unauthorized" not in str(exc) or not self._open():
-                    raise
-            await self._auth()  # e.g. the server restarted with a new token secret
-            return await self._request(msg_type, {**payload, "token": self._token}, extra_wait)
+        token = await self._ready()
+        try:
+            return await self._request(msg_type, {**payload, "token": token}, extra_wait)
+        except SMCPError as exc:
+            if "Unauthorized" not in str(exc) or not self._open():
+                raise
+        async with self._lock:  # e.g. the server restarted with a new token secret
+            if self._token == token and self._open():
+                await self._auth()
+            token = self._token
+        if token is None:
+            raise SMCPError("not connected")
+        return await self._request(msg_type, {**payload, "token": token}, extra_wait)
 
     # -- requests ------------------------------------------------------------
 
@@ -333,9 +396,8 @@ class SMCPClient:
         return await self.call_tool(tool_name, parameters)
 
     async def ping(self) -> dict[str, Any]:
-        async with self._lock:
-            await self._ready()
-            return await self._request("heartbeat", {})
+        await self._ready()
+        return await self._request("heartbeat", {})
 
 
 class SyncSMCPClient:
