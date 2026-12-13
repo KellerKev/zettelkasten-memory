@@ -726,7 +726,9 @@ and any named `tool`), and then runs it, inside that scope:
 | `{"type": "agent_status", "task_id": "..."}` | how that task is going (only for the node and user who sent it); with `"wait"`, until it changes after `"after"` (an `updated_at` already seen) |
 
 A2A has no way back to the sender, so `wait` is how a sender hears of a change
-without asking over and over. Tested against the rixi agent's federation sender
+without asking over and over. A protocol-level way back, reply tickets and signed
+result messages, is proposed in
+[proposals/smcp-a2a-result-delivery.md](proposals/smcp-a2a-result-delivery.md). Tested against the rixi agent's federation sender
 (SMCP 4.0 and 3, PS256 proofs, delegation chains). Several server processes
 sharing one store also share the record of used forwarding proofs, so a proof
 cannot be replayed to another replica.
