@@ -26,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional
 
 if TYPE_CHECKING:
     from .camouflage import CamouflageCodec
@@ -49,7 +49,11 @@ from .storelock import (
     atomic_write,
     file_stamp,
     store_lock,
+    store_lock_unless_busy,
 )
+
+#: a journal larger than this is folded into the store at the end of a transaction
+JOURNAL_COMPACT_BYTES = 8 << 20
 
 
 def _synchronized(method):
@@ -333,6 +337,12 @@ class ZettelMemory:
         self._disk_stamps: dict[str, tuple[int, int, int] | None] = {}
         self._version = 0
         self._saved_version = 0
+        # The journal next to a store: how much of it (file inode, bytes) this instance has
+        # applied, so a refresh applies only what other processes appended; and the
+        # _version every change up to which is in the journal (durable without a save).
+        self._journal_seen: dict[str, tuple[int, int]] = {}
+        self._journaled_version = 0
+        self.journal_compact_bytes = JOURNAL_COMPACT_BYTES
 
     # ------------------------------------------------------------------
     # Camouflage helpers
@@ -821,6 +831,22 @@ class ZettelMemory:
         """
         return self._delete_many([zettel_id], namespace=namespace) == 1
 
+    @_synchronized
+    def delete_many(self, zettel_ids: Iterable[str], *, namespace: str | None = "default") -> int:
+        """Delete several memories at once (in *namespace*; ids from elsewhere are
+        skipped), with one index update and one journal rewrite. Returns how many were
+        deleted. ``namespace=None`` spans all namespaces: for owners, never for a
+        tenant-scoped caller."""
+        return self._delete_many(list(zettel_ids), namespace=namespace)
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Whether something was added or deleted that is neither saved nor in the
+        journal (access statistics are not counted)."""
+        if self._version == self._saved_version:
+            return False
+        return not (self._journal_path is not None and self._version == self._journaled_version)
+
     def _delete_many(self, zettel_ids: list[str], *, namespace: str | None) -> int:
         """Delete *zettel_ids* (in *namespace* unless None) with one index
         update and one journal rewrite. Returns how many were deleted."""
@@ -879,6 +905,8 @@ class ZettelMemory:
         contains: str | None = None,
         metadata: dict[str, Any] | None = None,
         tags: set[str] | list[str] | None = None,
+        recorded_by: str | None = None,
+        where: Callable[[Zettel], bool] | None = None,
         dry_run: bool = True,
     ) -> dict[str, Any]:
         """Erase every memory that matches all of the given filters — e.g. all
@@ -892,6 +920,10 @@ class ZettelMemory:
           phone number matches the token that replaced it.
         - *metadata*: every given key has exactly this value.
         - *tags*: the memory carries every one of these tags.
+        - *recorded_by*: the authenticated writer recorded with the memory
+          (``Zettel.recorded_by``) is exactly this.
+        - *where*: a function of the memory; true means it matches. It sees
+          the memory as stored (tokenized, with a camouflage codec).
 
         At least one filter is required. Scoped to *namespace* (``None`` spans
         all namespaces). Links to the erased memories are removed from the
@@ -900,7 +932,15 @@ class ZettelMemory:
         """
         author = author or None  # an empty filter must never mean "everything"
         contains = contains or None
-        if author is None and contains is None and not metadata and not tags:
+        recorded_by = recorded_by or None
+        if (
+            author is None
+            and contains is None
+            and not metadata
+            and not tags
+            and recorded_by is None
+            and where is None
+        ):
             raise ValueError("delete_where needs at least one filter")
 
         def mask(text: str) -> str:
@@ -919,6 +959,10 @@ class ZettelMemory:
             if any(str(meta.get(k)) != v for k, v in want_meta.items()):
                 return False
             if want_tags and not want_tags <= z.tags:
+                return False
+            if recorded_by is not None and z.recorded_by != recorded_by:
+                return False
+            if where is not None and not where(z):
                 return False
             if needle is not None:
                 hay = "\n".join(
@@ -1191,6 +1235,16 @@ class ZettelMemory:
                         seen.add(pair)
                         edges.append(pair)  # type: ignore[arg-type]
         return nodes, edges
+
+    @_synchronized
+    def graph_data(
+        self, *, namespace: str | None = "default", max_nodes: int = 200
+    ) -> tuple[list[Zettel], list[tuple[str, str]]]:
+        """The link graph as data: ``(nodes, edges)``. Nodes are the memories (copies,
+        detokenized when a camouflage codec is set), the most-connected first, at most
+        *max_nodes*; edges are ``(id, id)`` pairs between them, each link once. Read-only:
+        looking at the graph is not an access. Scoped to *namespace* (``None`` = all)."""
+        return self._graph_nodes_edges(namespace, max_nodes)
 
     @_synchronized
     def export_graph(
@@ -1536,14 +1590,44 @@ class ZettelMemory:
             except Exception:
                 return
 
+    @staticmethod
+    def _journal_of(path: str | Path) -> Path:
+        return Path(str(path) + ".jrnl")
+
+    @staticmethod
+    def _journal_state(journal: Path) -> tuple[int, int] | None:
+        try:
+            st = os.stat(journal)
+        except FileNotFoundError:
+            return None
+        return (st.st_ino, st.st_size)
+
     def _journal_write(self, record: dict[str, Any]) -> None:
         if self._journal_path is None:
             return
-        line = self._journal_encode(record)
-        with open(self._journal_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        data = (self._journal_encode(record) + "\n").encode("utf-8")
+        journal = self._journal_path
+        jkey = str(journal.resolve())
+        # under the store's lock (already held inside a transaction), so a save in another
+        # process cannot empty the journal between its snapshot and this record
+        with store_lock_unless_busy(str(journal)[: -len(".jrnl")]):
+            before = self._journal_state(journal)
+            fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, data)  # one write: records of two writers never interleave
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            after = self._journal_state(journal)
+            seen = self._journal_seen.get(jkey)
+            if after is not None and (
+                before is None
+                or seen == before
+                or (seen is not None and seen[0] == 0 and before[1] == 0)
+            ):
+                # nothing of anybody else's in between: everything up to here is applied
+                self._journal_seen[jkey] = after
+        self._journaled_version = self._version
 
     def _journal_scrub(self, ids: set[str]) -> None:
         """Rewrite the journal without the stored copies of *ids*: their upsert
@@ -1564,10 +1648,66 @@ class ZettelMemory:
                     record = {**record, "zettels": zettels}
             kept.append(self._journal_encode(record))
         if changed:
-            atomic_write(path, ("\n".join(kept) + "\n" if kept else "").encode("utf-8"))
+            jkey = str(path.resolve())
+            with store_lock_unless_busy(str(path)[: -len(".jrnl")]):
+                caught_up = self._journal_seen.get(jkey) == self._journal_state(path)
+                atomic_write(path, ("\n".join(kept) + "\n" if kept else "").encode("utf-8"))
+                if caught_up:
+                    self._journal_seen[jkey] = self._journal_state(path)
+                else:  # the next refresh reads the store and the journal anew
+                    self._journal_seen.pop(jkey, None)
+
+    @staticmethod
+    def _journal_tail(
+        journal_path: Path, offset: int, key: bytes | str | None
+    ) -> tuple[list[dict[str, Any]], int]:
+        """The records after byte *offset*, and how many bytes they fill (complete,
+        readable lines only: a torn record at the end is left for later)."""
+        from . import crypto
+
+        with open(journal_path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+        records: list[dict[str, Any]] = []
+        used = 0
+        for raw in data.split(b"\n")[:-1]:
+            line = raw.decode("utf-8").strip()
+            if line:
+                try:
+                    if line[0] != "{":
+                        line = crypto.decrypt_bytes(base64.b64decode(line), key=key).decode("utf-8")
+                    records.append(json.loads(line))
+                except Exception:
+                    break
+            used += len(raw) + 1
+        return records, used
+
+    def _apply_journal(self, records: list[dict[str, Any]]) -> None:
+        """Apply journal records another process appended, keeping the index in step."""
+        changed: list[Zettel] = []
+        for record in records:
+            if record.get("op") == "upsert":
+                for zd in record.get("zettels", []):
+                    old = self._zettels.get(zd["id"])
+                    new = Zettel.from_dict(zd)
+                    self._zettels[new.id] = new
+                    if old is None or old.index_text != new.index_text:
+                        changed.append(new)
+            elif record.get("op") == "delete":
+                z = self._zettels.get(record.get("id"))
+                if z is not None:
+                    self._detach(z)
+        renewed = [z.id for z in changed if z.id in self._zettels]
+        if renewed:
+            self._index_remove(renewed)
+            self._index_add([self._zettels[zid] for zid in renewed])
+        self._reconcile_index()
 
     def _replay_journal(self, journal_path: Path, *, key: bytes | str | None = None) -> None:
-        for record in self._journal_records(journal_path, key):
+        self._replay_journal_records(list(self._journal_records(journal_path, key)))
+
+    def _replay_journal_records(self, records: list[dict[str, Any]]) -> None:
+        for record in records:
             op = record.get("op")
             if op == "upsert":
                 for zd in record.get("zettels", []):
@@ -1640,7 +1780,34 @@ class ZettelMemory:
             self._disk_stamps[skey] = file_stamp(path)
             self._saved_version = self._version
 
+    def _catch_up_journal(self, path: Path, key: bytes | str | None) -> bool:
+        """Apply what other processes appended to *path*'s journal since this instance
+        last read it. False if the journal was rewritten since (read it all anew)."""
+        journal = self._journal_of(path)
+        jkey = str(journal.resolve())
+        state, seen = self._journal_state(journal), self._journal_seen.get(jkey)
+        if state == seen:
+            return True
+        if state is None:  # gone: fine if it held nothing this instance had read
+            return seen is None or seen[1] == 0
+        if seen is None:
+            return False
+        if seen[0] == 0:  # there was no journal when this instance read the store
+            start = 0
+        elif seen[0] != state[0] or state[1] < seen[1]:
+            return False  # rewritten since
+        else:
+            start = seen[1]
+        records, used = self._journal_tail(journal, start, key)
+        if records:
+            self._apply_journal(records)
+        self._journal_seen[jkey] = (state[0], start + used)
+        return True
+
     def _save_locked(self, path: Path, *, encrypt: bool | str, key: bytes | str | None) -> None:
+        # The snapshot empties the journal: first take in what others journaled since this
+        # instance read it, so none of it is lost.
+        self._catch_up_journal(path, key)
         self._reconcile_index(add_missing=False)  # never persist a deleted memory's vector
         data = {
             "version": 2,
@@ -1689,6 +1856,7 @@ class ZettelMemory:
         journal = Path(str(path) + ".jrnl")
         if journal.exists():
             journal.write_text("", encoding="utf-8")
+            self._journal_seen[str(journal.resolve())] = self._journal_state(journal)
 
     @classmethod
     def load(
@@ -1779,8 +1947,14 @@ class ZettelMemory:
         # recovery / streaming persistence). Ops appended after this snapshot
         # are applied in order on top of it.
         journal = Path(str(path) + ".jrnl")
-        if journal.exists() and journal.stat().st_size > 0:
-            mem._replay_journal(journal, key=key)
+        state = mem._journal_state(journal)
+        if state is not None:
+            records, used = mem._journal_tail(journal, 0, key) if state[1] else ([], 0)
+            if records:
+                mem._replay_journal_records(records)
+            mem._journal_seen[str(journal.resolve())] = (state[0], used)
+        else:
+            mem._journal_seen[str(journal.resolve())] = (0, 0)  # none yet: all of a new one is new
 
         # Only force rebuild if the backend didn't restore vectors from persistence.
         # EmbeddingBackend.from_dict sets _dirty=False when vectors are loaded;
@@ -1810,19 +1984,25 @@ class ZettelMemory:
 
         Memories, links and the search index are replaced by what is on disk;
         this instance's settings (size limits, decay, the configured backend
-        and its embedding function) are kept. Raises ``StoreConflictError`` if
-        this instance has unsaved changes, rather than discarding them.
+        and its embedding function) are kept. When only the store's journal
+        grew (another process journaled changes), just those records are
+        applied. Raises ``StoreConflictError`` if this instance has changes
+        that are neither saved nor journaled, rather than discarding them.
         Unsaved access statistics (access counts, recency) are dropped.
         """
         path = Path(path)
         with store_lock(path), self._lock:
             skey = self._stamp_key(path)
             current = file_stamp(path)
-            if current is None or (
-                skey in self._disk_stamps and current == self._disk_stamps[skey]
-            ):
+            if current is None:
                 return False
-            if self._version != self._saved_version:
+            if skey in self._disk_stamps and current == self._disk_stamps[skey]:
+                journal = self._journal_of(path)
+                before = self._journal_seen.get(str(journal.resolve()))
+                if self._catch_up_journal(path, key):
+                    return self._journal_seen.get(str(journal.resolve())) != before
+                # the journal was rewritten (an erasure scrubbed it): read everything anew
+            if self.has_unsaved_changes:
                 raise StoreConflictError(
                     f"{path} was changed by another writer and this instance has unsaved "
                     "changes; save or discard them first"
@@ -1838,6 +2018,7 @@ class ZettelMemory:
             self._backend = fresh._backend
             self._loaded_encrypted = getattr(fresh, "_loaded_encrypted", False)
             self._disk_stamps[skey] = current
+            self._journal_seen.update(fresh._journal_seen)
             self._saved_version = self._version
             self._reconcile_index()
             return True
@@ -1865,6 +2046,12 @@ class ZettelMemory:
         The lock is per store file and re-entrant within a process. Hold it
         briefly: other writers wait (up to *timeout* seconds, then
         ``StoreLockedError``).
+
+        With a journal on this store (:meth:`enable_journal`), what changed is
+        already in the journal, so the store is not rewritten on the way out;
+        every other process applies the journal on its next transaction. The
+        journal is folded into the store once it outgrows
+        ``journal_compact_bytes`` (8 MiB).
         """
         path = Path(path)
         with store_lock(path, timeout), self._lock:
@@ -1873,7 +2060,15 @@ class ZettelMemory:
                 yield self
             finally:
                 if self._version != self._saved_version:
-                    self.save(path, encrypt=encrypt, key=key, timeout=timeout)
+                    journal = self._journal_of(path)
+                    durable = (
+                        self._journal_path is not None
+                        and self._journal_path.resolve() == journal.resolve()
+                        and self._version == self._journaled_version
+                    )
+                    state = self._journal_state(journal)
+                    if not durable or (state is not None and state[1] > self.journal_compact_bytes):
+                        self.save(path, encrypt=encrypt, key=key, timeout=timeout)
 
     # ------------------------------------------------------------------
     # Search index maintenance

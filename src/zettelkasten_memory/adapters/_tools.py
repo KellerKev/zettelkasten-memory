@@ -363,12 +363,10 @@ def stats(mem: ZettelMemory, *, namespace: str) -> dict[str, Any]:
 
 def clear(mem: ZettelMemory, confirm: bool = False, *, namespace: str) -> dict[str, Any]:
     """Delete every memory of the namespace. Nothing happens unless *confirm* is true."""
-    with mem._lock:
-        ids = [z.id for z in list(mem._zettels.values()) if z.namespace == namespace]
-        if not confirm:
-            return {"deleted": 0, "would_delete": len(ids), "confirm": False}
-        deleted = mem._delete_many(ids, namespace=namespace)
-    return {"deleted": deleted, "confirm": True}
+    res = mem.delete_where(namespace=namespace, where=lambda z: True, dry_run=not confirm)
+    if not confirm:
+        return {"deleted": 0, "would_delete": res["matched"], "confirm": False}
+    return {"deleted": res["deleted"], "confirm": True}
 
 
 def erase(
@@ -412,7 +410,7 @@ def graph(
     most-connected memories; ``truncated`` says whether the cap cut anything."""
     max_nodes = max(1, min(int(max_nodes), MAX_GRAPH_NODES))
     top = max(0, min(int(top), MAX_LIMIT))
-    nodes, edges = mem._graph_nodes_edges(namespace, max_nodes)
+    nodes, edges = mem.graph_data(namespace=namespace, max_nodes=max_nodes)
     total = mem.namespace_stats(namespace)["total_zettels"]
 
     def row(z) -> dict[str, Any]:

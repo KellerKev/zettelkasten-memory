@@ -98,7 +98,10 @@ print(z.id, z.tags, z.connections)
 
 ```python
 mem.delete(z.id)       # removes zettel and cleans up all links
+mem.delete_many([z1.id, z2.id])          # several at once, in the namespace (default "default")
 print(mem.stats)       # {"total_zettels": ..., "total_connections": ..., ...}
+
+nodes, edges = mem.graph_data(max_nodes=200)  # the link graph as data (read-only)
 ```
 
 ### Erasing what a person wrote, or what mentions them
@@ -109,8 +112,9 @@ mem.delete_where(author="u-anna", dry_run=False)         # what she wrote
 mem.delete_where(contains="anna@example.com", dry_run=False)  # what mentions her
 ```
 
-Filters combine (`author`, `contains`, `metadata`, `tags`) and are scoped to a
-namespace (`namespace=None` spans all). `contains` is case-insensitive and,
+Filters combine (`author`, `contains`, `metadata`, `tags`, `recorded_by` for
+the authenticated writer, and `where`, any function of the memory) and are
+scoped to a namespace (`namespace=None` spans all). `contains` is case-insensitive and,
 with a camouflage codec, is tokenized the same way stored content was, so an
 email address matches the token that replaced it at rest.
 
@@ -139,6 +143,14 @@ anything was added or deleted. The MCP and SMCP servers and the LangGraph and
 CrewAI adapters do this for every call, so they can share a store. Saves are
 atomic (a uniquely named temp file, fsynced, then renamed; the file is created
 `0600`).
+
+With a journal on the store (below), a transaction does not rewrite the file:
+what changed is already in the journal, and every other process applies the
+records it has not seen at the start of its next transaction. Processes with
+and without a journal can share one store. A save takes in what others
+journaled before it folds the journal into the file, so it never loses their
+changes. `mem.has_unsaved_changes` says whether something is neither saved nor
+journaled.
 
 Without a transaction, `save()` still refuses to overwrite: if this instance
 has read or written the file before and someone else has changed it since, it
@@ -1237,6 +1249,11 @@ mem.save("mem.json")           # compaction: writes a fresh snapshot, clears the
 Each record is encrypted per line when encryption key material is configured
 (no plaintext PII in the journal). Only structural add/delete operations are
 journaled; access-time metadata is persisted at the next `save`.
+
+The journal works with transactions: inside `mem.transaction("mem.json")` each
+change is appended under the store's lock and the store itself is not rewritten
+until the journal outgrows `mem.journal_compact_bytes` (8 MiB). Then the
+transaction folds it into a new snapshot.
 
 ### Consolidation and visualization
 

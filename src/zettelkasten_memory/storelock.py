@@ -155,6 +155,29 @@ def store_lock(path: str | Path, timeout: float = DEFAULT_TIMEOUT) -> Iterator[N
         lock.release()
 
 
+@contextlib.contextmanager
+def store_lock_unless_busy(path: str | Path, timeout: float = DEFAULT_TIMEOUT) -> Iterator[bool]:
+    """Hold the store's lock (yields True), unless another thread of this process holds
+    it (yields False without waiting). Then this process holds the OS lock already, so no
+    other process can be writing; waiting could deadlock with a thread that holds the
+    store lock and waits for a lock the caller holds."""
+    lock = _lock_for(path)
+    if not lock._tlock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        if lock._depth == 0:
+            lock._fh = _os_lock(lock.lock_path, timeout)
+        lock._depth += 1
+    except BaseException:
+        lock._tlock.release()
+        raise
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
 def file_stamp(path: str | Path) -> tuple[int, int, int] | None:
     """(inode, size, mtime_ns) of *path*, or None if it does not exist."""
     try:

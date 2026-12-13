@@ -89,7 +89,7 @@ class ZettelStorage:
     def reset(self) -> None:
         """Clear all memory."""
         with self._session():
-            self._mem._delete_many(list(self._mem._zettels), namespace=None)
+            self._mem.delete_where(namespace=None, where=lambda z: True, dry_run=False)
             if self._persist_path:
                 self._mem.save(self._persist_path)
 

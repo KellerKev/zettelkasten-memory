@@ -154,12 +154,9 @@ if _HAS_LANGGRAPH:
             key = op.key
 
             # Delete existing entry with same ns:key
-            to_delete = [
-                zid
-                for zid, z in self._mem._zettels.items()
-                if z.namespace == ns and z.metadata.get("_store_key") == key
-            ]
-            self._mem._delete_many(to_delete, namespace=ns)
+            self._mem.delete_where(
+                namespace=ns, where=lambda z: z.metadata.get("_store_key") == key, dry_run=False
+            )
 
             if op.value is not None:
                 content = (
