@@ -757,17 +757,55 @@ def test_config_multi_tenant_and_prefix_fallback():
     assert cfg.port == 9999
 
 
-def test_config_multi_namespace_requires_jwt_secret():
-    # serving >1 namespace without an independent JWT secret is refused (C1)
-    with pytest.raises(SystemExit, match="JWT_SECRET"):
-        SMCPServerConfig.from_env(
-            {"ZETTEL_SMCP_SECRET_KEY": "s", "ZETTEL_SMCP_API_KEYS": "k1=ns1,k2=ns2"}
-        )
-    # a single namespace is fine without one (random per-process secret)
+def test_config_multi_namespace_needs_no_jwt_secret():
+    # the server makes its own token key (independent of the channel secret): no setting
     cfg = SMCPServerConfig.from_env(
-        {"ZETTEL_SMCP_SECRET_KEY": "s", "ZETTEL_SMCP_API_KEYS": "k1=ns1,k2=ns1"}
+        {"ZETTEL_SMCP_SECRET_KEY": "s", "ZETTEL_SMCP_API_KEYS": "k1=ns1,k2=ns2"}
     )
     assert cfg.jwt_secret == ""
+
+
+def test_token_key_is_shared_by_replicas_and_not_the_channel_secret(tmp_path, crypto):
+    """Without ZETTEL_SMCP_JWT_SECRET, processes with the same identity key (or, for a
+    version 3 server, the same store) accept each other's tokens; a client holding the
+    channel secret still cannot make one."""
+    keys = {API_KEY_A: "tenant-a", API_KEY_B: "tenant-b"}
+
+    def server(**cfg):
+        config = SMCPServerConfig(secret_key=SECRET, api_keys=keys, **cfg)
+        return ZettelSMCPServer(ZettelMemory(), config, str(tmp_path / "memory.bin"))
+
+    ident = str(tmp_path / "server.key")
+    one, two = server(identity_key=ident), server(identity_key=ident)
+    assert one._jwt_secret == two._jwt_secret
+    assert one._jwt_secret != crypto.derived_jwt_secret
+    from zettelkasten_memory.adapters import smcp_v4
+
+    raw = smcp_v4.load_or_create_identity(ident).private_bytes_raw().hex()
+    assert one._jwt_secret != raw  # derived, not the key itself
+    other = ZettelSMCPServer(
+        ZettelMemory(),
+        SMCPServerConfig(secret_key=SECRET, api_keys=keys, identity_key=str(tmp_path / "b.key")),
+    )
+    assert other._jwt_secret != one._jwt_secret  # another server, another key
+
+    v3a, v3b = server(), server()  # version 3 only: a key file next to the store
+    assert v3a._jwt_secret == v3b._jwt_secret != one._jwt_secret
+    assert oct((tmp_path / "memory.bin.tokens").stat().st_mode & 0o777) == "0o600"
+    assert server(jwt_secret="explicit-and-long-enough-for-hs256-x")._jwt_secret.startswith(
+        "explicit"
+    )
+    alone = ZettelSMCPServer(ZettelMemory(), SMCPServerConfig(secret_key=SECRET, api_keys=keys))
+    assert alone._jwt_secret not in (one._jwt_secret, v3a._jwt_secret)
+
+    # a token from one replica works on the other
+    v3a.crypto = v3b.crypto = crypto
+    auth = _roundtrip(v3a, crypto, "auth", {"api_key": API_KEY_A})
+    token = auth["payload"]["token"]
+    resp = _roundtrip(
+        v3b, crypto, "tool_invoke", {"token": token, "tool_name": "memory_stats", "parameters": {}}
+    )
+    assert resp["type"] == "tool_response"
 
 
 def test_forged_jwt_from_channel_secret_rejected(crypto):

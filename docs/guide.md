@@ -652,7 +652,6 @@ modification.
 ```bash
 export ZETTEL_SMCP_SECRET_KEY="a-strong-shared-secret"
 export ZETTEL_SMCP_API_KEYS="alpha-key=tenant-a,beta-key=tenant-b"   # key -> namespace
-export ZETTEL_SMCP_JWT_SECRET=$(python -c "import os; print(os.urandom(32).hex())")  # required for multi-tenant
 export ZETTEL_MEMORY_KEY=$(python -c "import os; print(os.urandom(32).hex())")
 
 pixi run -e secure python -m zettelkasten_memory.adapters.smcp_server \
@@ -663,9 +662,10 @@ pixi run -e secure python -m zettelkasten_memory.adapters.smcp_server \
 rides inside the JWT, and every tool call is scoped to it at the storage layer.
 A client-supplied `namespace` parameter is ignored, and `memory_stats` reports only
 the caller's own namespace. There are no default credentials — the server refuses to
-start without a secret and at least one API key, and (when it serves more than one
-namespace) without an explicit `ZETTEL_SMCP_JWT_SECRET` that is independent of the
-shared channel secret.
+start without a secret and at least one API key. Session tokens are signed with a
+key that is independent of the shared channel secret: `ZETTEL_SMCP_JWT_SECRET` if
+set, else one derived from the server's identity key, else a random one kept in
+`<store>.tokens`, so every process of one server accepts the same tokens.
 
 | Env var | Meaning | Default |
 |---|---|---|
@@ -675,7 +675,7 @@ shared channel secret.
 | `ZETTEL_SMCP_CLIENT_KEYS` | `api_key=<client key hex>` pairs: that API key is accepted only in a 4.0 session whose client proved that key (for a gateway: its instance key), so the API key alone is of no use. Repeat an API key to accept several client keys (both keys while a gateway rotates its key) | none |
 | `ZETTEL_SMCP_REQUIRE_CLIENT_KEY` | refuse 4.0 clients that prove no key | off |
 | `ZETTEL_SMCP_API_KEY` / `_API_KEYS` | single key, or `key=ns` pairs | required |
-| `ZETTEL_SMCP_JWT_SECRET` | JWT signing secret, independent of the channel key | required for multi-namespace; else random per-process |
+| `ZETTEL_SMCP_JWT_SECRET` | session-token signing secret, independent of the channel key | derived from the identity key (HKDF), else random in `<store>.tokens` (0600), else random per process |
 | `ZETTEL_SMCP_DELEGATE_KEYS` | keys of trusted front ends (a gateway that authenticates its callers) that may name the `namespace` and the `author` of each call | none |
 | `ZETTEL_SMCP_ADMIN_KEYS` | keys that may also delete in a protected namespace (each is a delegate) | none |
 | `ZETTEL_SMCP_PROTECTED_NAMESPACES` | namespaces only an admin key may delete from (`memory_delete`, `memory_clear`, `memory_prune` and `memory_erase` without `dry_run`): what a whole team shares. A store that contains personal data (email address, phone number, card number) is refused there | none |

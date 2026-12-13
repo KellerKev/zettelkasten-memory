@@ -29,10 +29,11 @@ All secrets come from environment variables (never CLI flags):
     ZETTEL_SMCP_REQUIRE_CLIENT_KEY  refuse 4.0 clients that prove no key
     ZETTEL_SMCP_SECRET_KEY   shared secret for the version 3 channel (required
                              unless V4_ONLY)
-    ZETTEL_SMCP_JWT_SECRET   JWT HS256 secret, independent of the channel secret
-                             (required for multi-namespace servers; a
-                             single-namespace server gets a random per-process
-                             secret if unset)
+    ZETTEL_SMCP_JWT_SECRET   session-token (HS256) secret, independent of the channel
+                             secret. Unset: derived from the identity key (every
+                             process with the same server.key accepts the same
+                             tokens), else kept in <store>.tokens, else random
+                             per process
     ZETTEL_SMCP_KDF_SALT     per-deployment KDF salt (must match clients)
     ZETTEL_SMCP_API_KEY      single API key bound to ZETTEL_NAMESPACE/default
     ZETTEL_SMCP_API_KEYS     comma-separated key=namespace pairs
@@ -176,7 +177,7 @@ class SMCPServerConfig:
     port: int = 8765
     node_id: str = "zettel-memory"
     secret_key: str = ""
-    jwt_secret: str = ""  # empty -> derived from secret_key
+    jwt_secret: str = ""  # empty -> from the identity key, else <store>.tokens, else random
     kdf_salt: str = ""
     api_keys: dict[str, str] = field(default_factory=dict)  # api_key -> namespace
     # API keys of trusted front ends (a gateway that authenticates the real
@@ -272,21 +273,11 @@ class SMCPServerConfig:
                 "refuses to run without client authentication"
             )
 
-        # The JWT signing key must be independent of the channel secret: every
-        # client holds the channel secret, so a JWT secret derived from it could
-        # be recomputed by any client to forge a token for another namespace.
-        # When more than one namespace is served, require an explicit,
-        # independent ZETTEL_SMCP_JWT_SECRET so tokens are not cross-forgeable
-        # (and so tokens validate across replicas).  A single-namespace server
-        # gets a random per-process secret if none is set.
+        # The session-token key is never derived from the channel secret (every version 3
+        # client holds that, and could forge tokens for another namespace with it). Unset, the
+        # server derives one from its identity key or keeps a random one next to the store
+        # (ZettelSMCPServer._token_secret), so replicas sharing those agree without a setting.
         jwt_secret = _env("JWT_SECRET", env)
-        if not jwt_secret and len(set(api_keys.values())) > 1:
-            raise SystemExit(
-                "ZETTEL_SMCP_JWT_SECRET is required when serving multiple "
-                "namespaces: it must be independent of the shared channel "
-                "secret, which every client holds and could otherwise use to "
-                "forge tokens for another tenant"
-            )
 
         client_keys: dict[str, list[str]] = {}
         for pair in _env("CLIENT_KEYS", env).split(","):
@@ -444,11 +435,9 @@ class ZettelSMCPServer:
         self._plain = False
         self._conn_key: str | None = None
         self._rid = ""
-        # Independent of the channel secret by design (see SMCPServerConfig).
-        # An explicit secret is stable across restarts/replicas; otherwise a
-        # random per-process secret is used (outstanding tokens are invalidated
-        # on restart, and clients simply re-authenticate).
-        self._jwt_secret = config.jwt_secret or secrets.token_urlsafe(32)
+        # Independent of the channel secret by design. Explicit, or derived from what every
+        # process of this server shares anyway (see _token_secret).
+        self._jwt_secret = config.jwt_secret or self._token_secret()
         # Reading a memory changes it too (access count, recency, reinforcement). Those
         # changes are saved in the background rather than on every search, and once more
         # when the server stops, so "what is used most" survives a restart.
@@ -465,6 +454,42 @@ class ZettelSMCPServer:
         # calls waiting for something: "mail:<agent>" / "task:<id>" -> [(loop, future)]
         self._waiters: dict[str, list] = {}
         self.hub = self._build_hub() if config.hub_enabled else None
+
+    def _token_secret(self) -> str:
+        """The session-token key when none is configured, the same in every process that
+        shares this server's identity key (or, without one, its store), and across restarts.
+
+        From the identity key: HKDF-SHA256 with its own label, so it is neither the key nor
+        anything a client sees. Without one: a random key in ``<store>.tokens`` (0600, made
+        once under the store's lock). Without either: random for this process (outstanding
+        tokens end with it; clients re-authenticate)."""
+        if self.identity is not None:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+            raw = self.identity.private_bytes(
+                serialization.Encoding.Raw,
+                serialization.PrivateFormat.Raw,
+                serialization.NoEncryption(),
+            )
+            return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                        info=b"zettel-smcp session tokens v1").derive(raw).hex()
+        if self.persist_path:
+            from zettelkasten_memory.storelock import atomic_write, store_lock
+
+            path = f"{self.persist_path}.tokens"
+            with store_lock(path):
+                try:
+                    with open(path, encoding="ascii") as fh:
+                        secret = fh.read().strip()
+                    if len(secret) >= 64:
+                        return secret
+                except FileNotFoundError:
+                    pass
+                secret = secrets.token_hex(32)
+                atomic_write(path, (secret + "\n").encode())
+                return secret
+        return secrets.token_urlsafe(32)
 
     def _build_hub(self):
         from zettelkasten_memory.adapters.smcp_hub import AgentHub, AuditLog, AuditSink, HubPolicy

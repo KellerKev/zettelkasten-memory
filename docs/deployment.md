@@ -61,7 +61,6 @@ first start and kept in the `zettel-data` volume with the store.
 | `ZETTEL_TLS` | `internal`: Caddy's own CA, for a network without public DNS. Agents trust its root certificate, `docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt .`<br>an email address: a Let's Encrypt certificate (the name must resolve to this host and port 80 be reachable)<br>`/certs/cert.pem /certs/key.pem`: your own certificate (mount `/certs` into the caddy service) |
 | `ZETTEL_ALLOW_FROM` | source ranges allowed to connect, e.g. `10.0.0.0/8 192.168.0.0/16` |
 | `ZETTEL_SMCP_V4_ONLY=1` | SMCP 4.0 only: no shared channel secret exists |
-| `ZETTEL_SMCP_JWT_SECRET` | `openssl rand -hex 32` |
 | `ZETTEL_SMCP_API_KEYS` | one `api-key=namespace` pair per agent |
 | `ZETTEL_SMCP_CLIENT_KEYS` + `ZETTEL_SMCP_REQUIRE_CLIENT_KEY=1` | one `api-key=client-public-key` pair per agent |
 | `ZETTEL_SMCP_PROTECTED_NAMESPACES` | namespaces several agents share, which only an admin key may delete from |
@@ -331,8 +330,9 @@ union of their connections; a process that dies without shutting down drops
 out after two minutes. An inbox waiting on one process wakes, within half a
 second, for mail delivered through another. Run them behind a load balancer on
 different ports, or on one port with `ZETTEL_SMCP_REUSE_PORT=1` (Linux, BSD).
-Give them one `ZETTEL_SMCP_JWT_SECRET` so a session token from one is valid on
-the others. The processes must share a local filesystem: they coordinate with
+They share `server.key`, and the key that signs session tokens is derived from
+it, so a token from one process is valid on the others with nothing to set.
+The processes must share a local filesystem: they coordinate with
 file locks, which network filesystems do not reliably provide.
 
 ## Behind a firewall: through a DMZ host
@@ -453,7 +453,8 @@ It binds to `127.0.0.1:8765`. Put Caddy in front, or one of the tunnels above.
   refused messages and failed authentications are logged too.
 - **Backups:** the `zettel-data` volume (`memory.bin` and, with the hub,
   `memory.bin.hub` and `memory.bin.hub.journal`, all encrypted, the hub's audit
-  log, and `server.key`)
+  log, and `server.key`, which also signs session tokens; a server without one
+  keeps that key in `memory.bin.tokens`)
   plus `ZETTEL_MEMORY_KEY`, stored apart from each other.
   Restoring the server key keeps every agent's pin valid; losing it means a
   new key and re-pinning every agent.

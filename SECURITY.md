@@ -134,12 +134,15 @@ message-freshness window, and per-connection replay rejection.
 - **The JWT signing key is independent of the channel secret.** Every client
   holds the shared `ZETTEL_SMCP_SECRET_KEY` to use the encrypted channel, so
   a JWT secret *derived* from it could be recomputed by any client to forge a
-  token for another namespace. A server that serves **more than one
-  namespace therefore requires an explicit `ZETTEL_SMCP_JWT_SECRET`** and
-  refuses to start without one; a single-namespace server uses a random
-  per-process secret if none is set (outstanding tokens are invalidated on
-  restart — clients simply re-authenticate). Set an explicit secret when you
-  run multiple replicas so tokens validate across them.
+  token for another namespace. The server therefore never derives it from
+  the channel secret. It uses `ZETTEL_SMCP_JWT_SECRET` when set; otherwise
+  it derives one from its identity key (HKDF-SHA256 with its own label, so
+  neither the key nor anything a client sees), or, without an identity key,
+  keeps a random one in `<store>.tokens` (0600). Every process sharing the
+  server key or the store therefore accepts the same tokens, across
+  restarts too, with nothing to configure. The token key is then as
+  sensitive as `server.key` or the store; anyone who can read those can mint
+  tokens. Only a server with neither uses a random per-process key.
 - **Replay protection.** The freshness window alone lets a captured,
   still-fresh envelope replay verbatim; each connection additionally rejects
   a message id it has already seen within the window. This is best-effort
