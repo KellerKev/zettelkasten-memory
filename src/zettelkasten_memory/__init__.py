@@ -10,6 +10,7 @@ from .backends import (
     HybridBackend,
     SearchBackend,
     TfidfBackend,
+    embedder_id,
 )
 from .camouflage import CamouflageCodec, CamouflageError
 from .compression import CompressedVectors, TurboQuantCompressor
@@ -26,7 +27,7 @@ from .providers import (
 )
 from .storelock import StoreConflictError, StoreLockedError
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 __all__ = [
     "CamouflageCodec",
     "CamouflageError",
@@ -49,6 +50,7 @@ __all__ = [
     "TfidfBackend",
     "TurboQuantCompressor",
     "VoyageEmbeddings",
+    "embedder_id",
     "Zettel",
     "ZettelMemory",
 ]

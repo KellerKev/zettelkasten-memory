@@ -302,6 +302,9 @@ class EmbeddingBackend:
         self._id_order: list[str] = []
         self._dirty = True
         self._buf: np.ndarray | None = None  # growth buffer behind _vectors
+        # the model the vectors came from (see embedder_id); kept through a
+        # load without embed_fn, replaced by the next full build
+        self._embedder: str | None = embedder_id(embed_fn)
         # the last text embedded as a query: storing a memory first probes for
         # links with its text, then appends that same vector instead of
         # embedding the text a second time
@@ -359,6 +362,7 @@ class EmbeddingBackend:
         self._compressed = (
             self._compressor.compress(self._vectors) if self._compressor is not None else None
         )
+        self._embedder = embedder_id(self._embed_fn)
         self._dirty = False
 
     def _embed(self, texts: list[str]) -> np.ndarray:
@@ -527,6 +531,8 @@ class EmbeddingBackend:
             ).decode()
             result["vectors_shape"] = list(self._vectors.shape)
             result["id_order"] = self._id_order
+        if self._embedder and ("vectors" in result or "compressed_vectors" in result):
+            result["embedder"] = self._embedder
 
         return result
 
@@ -547,18 +553,22 @@ class EmbeddingBackend:
             compressor=compressor,
         )
 
-        # Restore persisted vectors
+        # Restore persisted vectors, unless another model made them
         id_order = data.get("id_order", [])
-        if "compressed_vectors" in data:
+        if not _same_embedder(data.get("embedder"), embed_fn):
+            instance._dirty = True   # embedded again with this model on first use
+        elif "compressed_vectors" in data:
             instance._compressed = CompressedVectors.from_dict(data["compressed_vectors"])
             instance._id_order = id_order
             instance._dirty = False
+            instance._embedder = data.get("embedder") or instance._embedder
         elif "vectors" in data:
             shape = tuple(data["vectors_shape"])
             raw = np.frombuffer(base64.b64decode(data["vectors"]), dtype=np.float16).reshape(shape)
             instance._vectors = raw.astype(np.float32)
             instance._id_order = id_order
             instance._dirty = False
+            instance._embedder = data.get("embedder") or instance._embedder
             # Compress on load if compressor is now provided
             if compressor is not None:
                 instance._compressed = compressor.compress(instance._vectors)
@@ -775,6 +785,7 @@ class FaissBackend:
         self._id_order: list[str] = []
         self._dim: int | None = None
         self._dirty = True
+        self._embedder: str | None = embedder_id(embed_fn)  # see EmbeddingBackend
         self._last_query: tuple[str, np.ndarray] | None = None  # see EmbeddingBackend
 
     @classmethod
@@ -829,6 +840,7 @@ class FaissBackend:
         index.add(vecs)
         self._index = index
         self._id_order = list(ids)
+        self._embedder = embedder_id(self._embed_fn)
         self._dirty = False
 
     # -- incremental maintenance -------------------------------------
@@ -927,6 +939,8 @@ class FaissBackend:
             result["index"] = base64.b64encode(bytes(blob)).decode()
             result["id_order"] = self._id_order
             result["dim"] = self._dim
+            if self._embedder:
+                result["embedder"] = self._embedder
         return result
 
     @classmethod
@@ -938,19 +952,46 @@ class FaissBackend:
             hnsw_m=data.get("hnsw_m", 32),
             search_k=data.get("search_k", 64),
         )
-        if "index" in data and data.get("id_order"):
+        if "index" in data and data.get("id_order") and _same_embedder(data.get("embedder"), embed_fn):
             faiss = _require_faiss()
             raw = np.frombuffer(base64.b64decode(data["index"]), dtype=np.uint8)
             instance._index = faiss.deserialize_index(raw)
             instance._id_order = data["id_order"]
             instance._dim = data.get("dim")
             instance._dirty = False
+            instance._embedder = data.get("embedder") or instance._embedder
         return instance
 
 
 # ------------------------------------------------------------------
 # Registry — resolve backend type string to class
 # ------------------------------------------------------------------
+
+
+def embedder_id(embed_fn: Any) -> str | None:
+    """Which model *embed_fn* embeds with, or None when it can't tell: the
+    ``embedder_id`` attribute of a function (the providers have one), else
+    ``Class:model`` of an object with a ``model`` attribute.
+
+    Backends store it with their vectors; a store loaded with a function of
+    another id throws its vectors away and embeds everything again, because
+    vectors of two models can't be compared (and may differ in size). Give a
+    plain function an ``embedder_id`` attribute to get the same protection."""
+    if embed_fn is None:
+        return None
+    ident = getattr(embed_fn, "embedder_id", None)
+    if isinstance(ident, str) and ident:
+        return ident
+    model = getattr(embed_fn, "model", None) or getattr(embed_fn, "model_name", None)
+    if isinstance(model, str) and model:
+        return f"{type(embed_fn).__name__}:{model}"
+    return None
+
+
+def _same_embedder(stored: Any, embed_fn: Any) -> bool:
+    """False only when both sides are known and differ."""
+    current = embedder_id(embed_fn)
+    return not (stored and current and stored != current)
 
 
 def embed_fn_of(backend: Any) -> EmbedFn | None:

@@ -36,6 +36,14 @@ class _BaseProvider:
         self.batch_size = batch_size
         self.max_retries = max_retries
 
+    @property
+    def embedder_id(self) -> str:
+        """Which model this provider embeds with (``Class:model``). Stored with
+        a store's vectors, so loading it with another model re-embeds instead
+        of comparing vectors of two models."""
+        model = getattr(self, "model", None) or getattr(self, "model_name", None) or ""
+        return f"{type(self).__name__}:{model}"
+
     def __call__(self, texts: list[str]) -> np.ndarray:
         all_embeddings: list[np.ndarray] = []
         for start in range(0, len(texts), self.batch_size):

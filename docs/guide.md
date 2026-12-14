@@ -343,7 +343,12 @@ that one text once (the vector that found its links becomes its row), deleting
 one drops its row, and loading a store with a journal embeds only the memories
 the saved index lacks. Nothing re-embeds the whole store except switching to another backend
 or embedding model: after changing the model, call `mem.reindex(new_backend)` (inside
-`transaction()`, or save afterwards) to embed every memory again with the new one. (TF-IDF refits its small in-memory index after a change;
+`transaction()`, or save afterwards) to embed every memory again with the new one.
+A saved store also records which model made its vectors (`embedder_id`: the providers
+give `Class:model`, a plain function can set an `embedder_id` attribute). Loading it with
+another model drops those vectors and embeds every memory again on first use, so vectors
+of two models are never compared; with the same model, or a function that does not say
+which model it is, the saved vectors are used as before. (TF-IDF refits its small in-memory index after a change;
 that needs no API calls.) FAISS `hnsw` cannot delete in place, so a delete
 rebuilds the graph from the stored vectors: O(n), but no embedding calls.
 

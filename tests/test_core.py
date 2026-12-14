@@ -763,6 +763,76 @@ def test_reindex_switches_the_embedding_model(tmp_path):
     assert "PostgreSQL" in loaded.search("database", limit=1)[0].zettel.content
 
 
+class _Model:
+    """An embedding function that says which model it is (like the providers)."""
+
+    def __init__(self, name, fn):
+        self.embedder_id, self._fn, self.calls = f"test:{name}", fn, 0
+
+    def __call__(self, texts):
+        self.calls += 1
+        return self._fn(texts)
+
+
+@pytest.mark.parametrize("kind", ["embedding", "hybrid", "faiss"])
+def test_a_store_loaded_with_another_model_is_embedded_again(kind, tmp_path):
+    """The vectors remember their model: loading a store with another one
+    rebuilds them instead of comparing vectors of two models."""
+    from zettelkasten_memory import FaissBackend, HybridBackend
+    from zettelkasten_memory.backends import embedder_id
+
+    if kind == "faiss":
+        pytest.importorskip("faiss")
+    make = {"embedding": lambda fn: EmbeddingBackend(embed_fn=fn),
+            "hybrid": lambda fn: HybridBackend(embed_fn=fn),
+            "faiss": lambda fn: FaissBackend(embed_fn=fn)}[kind]
+
+    def vectors(m):
+        b = getattr(m._backend, "_embedding", m._backend)
+        built = b._index if kind == "faiss" else b._vectors
+        return b, (None if built is None else built.ntotal if kind == "faiss" else built.shape)
+
+    path = tmp_path / "memory.json"
+    old = _Model("old", _fake_embed)
+    mem = ZettelMemory(backend=make(old))
+    mem.add("PostgreSQL is the primary database")
+    mem.add("We deploy with Docker on Fridays")
+    mem.save(path)
+    saved = json.loads(path.read_text())["backend"]
+    assert (saved.get("embedding") or saved)["embedder"] == "test:old"
+
+    # same model: the saved vectors are used as they are
+    same = _Model("old", _fake_embed)
+    loaded = ZettelMemory.load(path, embed_fn=same)
+    assert not vectors(loaded)[0].needs_rebuild
+    assert "PostgreSQL" in loaded.search("database", limit=1)[0].zettel.content
+
+    # another model: embedded again with it, never mixed with the old vectors
+    new = _Model("new", _other_model)
+    loaded = ZettelMemory.load(path, embed_fn=new)
+    assert vectors(loaded)[0].needs_rebuild
+    assert "PostgreSQL" in loaded.search("database", limit=1)[0].zettel.content
+    backend, size = vectors(loaded)
+    assert size == (2 if kind == "faiss" else (2, len(_HYBRID_VOCAB) + 2))
+    assert backend._embedder == "test:new" and new.calls >= 1
+    loaded.save(path)
+    saved = json.loads(path.read_text())["backend"]
+    assert (saved.get("embedding") or saved)["embedder"] == "test:new"
+
+    # a function that can't say which model it is: trusted, as before
+    assert embedder_id(_fake_embed) is None
+    loaded = ZettelMemory.load(path, embed_fn=_other_model)
+    assert not vectors(loaded)[0].needs_rebuild
+
+
+def test_providers_name_their_model():
+    from zettelkasten_memory.backends import embedder_id
+    from zettelkasten_memory.providers import OllamaEmbeddings
+
+    assert embedder_id(OllamaEmbeddings(model="nomic-embed-text")) == "OllamaEmbeddings:nomic-embed-text"
+    assert embedder_id(OllamaEmbeddings(model="mxbai-embed-large")) != embedder_id(OllamaEmbeddings())
+
+
 def test_reindex_without_a_backend_and_on_an_empty_store():
     mem = ZettelMemory(backend=EmbeddingBackend(embed_fn=_fake_embed))
     assert mem.reindex() == 0
