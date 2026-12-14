@@ -348,7 +348,17 @@ A saved store also records which model made its vectors (`embedder_id`: the prov
 give `Class:model`, a plain function can set an `embedder_id` attribute). Loading it with
 another model drops those vectors and embeds every memory again on first use, so vectors
 of two models are never compared; with the same model, or a function that does not say
-which model it is, the saved vectors are used as before. (TF-IDF refits its small in-memory index after a change;
+which model it is, the saved vectors are used as before.
+A memory the embedding service declines is kept in the keyword index only: a gateway
+that keeps notes about people away from a remote model answers with a refusal, which a
+provider reports as `EmbeddingRefused` (raise it from your own `embed_fn` for the same
+treatment). The store succeeds, keyword search finds the memory, the refused text is not
+sent again unless it changes, and `stats["keyword_only"]` counts such memories;
+`mem.reindex()` asks again, for example after the policy changed. One refused memory in a
+batch is retried text by text, so the others still get vectors. A service that is down
+fails neither a store nor a search either: search answers from keywords, the service is
+left alone for `EmbeddingBackend.cooldown` seconds (60), and the vectors catch up once it
+is back. Only an explicit `reindex()` reports the outage. (TF-IDF refits its small in-memory index after a change;
 that needs no API calls.) FAISS `hnsw` cannot delete in place, so a delete
 rebuilds the graph from the stored vectors: O(n), but no embedding calls.
 

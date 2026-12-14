@@ -43,6 +43,7 @@ from .backends import (
 )
 import numpy as np
 
+from .providers import EmbeddingRefused
 from .storelock import (
     DEFAULT_TIMEOUT,
     StoreConflictError,
@@ -602,7 +603,10 @@ class ZettelMemory:
 
         self._rebuild_index_if_needed()
 
-        raw_pairs = self._backend.query(query)
+        raw_pairs = self._similar_or_none(self._backend.query, query) or []
+        if raw_pairs and isinstance(self._backend, EmbeddingBackend):
+            # no keyword half to find the memories it could not embed
+            raw_pairs = self._with_keyword_only(query, raw_pairs)
         now = time.time()
         visible = self._visibility(now, as_of, include_history, trust)
 
@@ -1073,7 +1077,9 @@ class ZettelMemory:
             return []
         now = time.time()
         out = []
-        for cid, sim in self._backend.find_similar(z.index_text, min_similarity):
+        for cid, sim in self._similar_or_none(
+            self._backend.find_similar, z.index_text, min_similarity
+        ) or []:
             other = self._zettels.get(cid)
             if (
                 other is None
@@ -1289,6 +1295,7 @@ class ZettelMemory:
             "total_connections": total_connections // 2,  # bidirectional, so halve
             "avg_connections": (total_connections / len(self._zettels)) if self._zettels else 0,
             "index_dirty": self._backend.needs_rebuild,
+            "keyword_only": len(self._keyword_only_ids()),
             "namespaces": namespaces,
         }
 
@@ -1306,8 +1313,11 @@ class ZettelMemory:
         """
         if backend is not None:
             self._backend = backend
+        retry = getattr(self._backend, "retry_refused", None)
+        if retry is not None:
+            retry()   # a refused memory is asked again (the policy may have changed)
         self._backend.needs_rebuild = True
-        self._rebuild_index_if_needed()
+        self._rebuild_index_if_needed(strict=True)
         self._version += 1
         return len(self._zettels)
 
@@ -1333,6 +1343,7 @@ class ZettelMemory:
             "total_connections": internal_edges // 2,  # bidirectional, so halve
             "avg_connections": (internal_edges / len(own)) if own else 0,
             "index_dirty": self._backend.needs_rebuild,
+            "keyword_only": len(self._keyword_only_ids() & own_ids),
             "namespace": namespace,
             "by_status": by_status,
         }
@@ -1439,7 +1450,9 @@ class ZettelMemory:
                 parent[ra] = rb
 
         for z in scope:
-            for cid, _sim in self._backend.find_similar(z.index_text, min_similarity):
+            for cid, _sim in self._similar_or_none(
+                self._backend.find_similar, z.index_text, min_similarity
+            ) or []:
                 if cid in id_set and cid != z.id:
                     union(z.id, cid)
 
@@ -2187,16 +2200,60 @@ class ZettelMemory:
     # Internal
     # ------------------------------------------------------------------
 
+    def _with_keyword_only(
+        self, query: str, pairs: list[tuple[str, float]]
+    ) -> list[tuple[str, float]]:
+        """*pairs* plus the keyword-only memories sharing words with *query*,
+        scored by the share of query words they contain."""
+        extra = self._keyword_only_ids() - {zid for zid, _ in pairs}
+        words = set(query.lower().split())
+        if not extra or not words:
+            return pairs
+        found = []
+        for zid in extra:
+            z = self._zettels.get(zid)
+            if z is None:
+                continue
+            overlap = len(words & set(z.index_text.lower().split()))
+            if overlap:
+                found.append((zid, overlap / len(words)))
+        return sorted(pairs + found, key=lambda p: p[1], reverse=True) if found else pairs
+
+    def _keyword_only_ids(self) -> set[str]:
+        """Memories the embedding service refused (found by keywords only)."""
+        get = getattr(self._backend, "keyword_only_ids", None)
+        return set(get()) if get is not None else set()
+
     def _make_id(self, content: str) -> str:
         raw = f"{content}:{time.time_ns()}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
-    def _rebuild_index_if_needed(self) -> None:
+    def _rebuild_index_if_needed(self, *, strict: bool = False) -> None:
+        """Build the index if it is stale. A failing embedding service only
+        leaves it stale (tried again later, keyword search meanwhile), unless
+        *strict*, for an explicit ``reindex``."""
         if not self._backend.needs_rebuild or not self._zettels:
             return
         ids = list(self._zettels.keys())
         texts = [self._zettels[zid].index_text for zid in ids]
-        self._backend.build_index(ids, texts)
+        try:
+            self._backend.build_index(ids, texts)
+        except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise
+            logger.warning("index rebuild failed (%s); keyword search until it succeeds", exc)
+
+    def _similar_or_none(self, call, *args):
+        """A similarity call on the backend; None when the embedding service
+        refused the text or failed (callers fall back to keywords or skip
+        linking). Store and search never fail on the embedding service."""
+        try:
+            return call(*args)
+        except EmbeddingRefused:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("similarity search failed (%s); keyword results only", exc)
+            return None
 
     def _link_zettel(self, new_zettel: Zettel) -> None:
         """Find existing zettels similar to the new one and create bidirectional links.
@@ -2211,7 +2268,7 @@ class ZettelMemory:
             # memory's similarities to the store. Vectorised when the backend
             # can; with too few memories for a spread, the backend's fixed cut.
             vec = getattr(self._backend, "similarity_vector", None)
-            got = vec(new_zettel.index_text) if vec is not None else None
+            got = self._similar_or_none(vec, new_zettel.index_text) if vec is not None else None
             if got is not None and len(got[0]) >= AUTO_LINK_MIN_MEMORIES:
                 ids, sims = got
                 sims = np.asarray(sims, dtype=np.float64)
@@ -2220,7 +2277,9 @@ class ZettelMemory:
             else:
                 cut = float(getattr(self._backend, "link_threshold", 0.25))
         if candidates is None:
-            candidates = self._backend.find_similar(new_zettel.index_text, cut)
+            candidates = self._similar_or_none(
+                self._backend.find_similar, new_zettel.index_text, cut
+            ) or []
         similar = [
             (zid, sim)
             for zid, sim in candidates

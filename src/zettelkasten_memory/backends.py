@@ -20,17 +20,38 @@ written to disk by the next save). ``remove`` always drops rows, even while
 the index is marked stale; ``add`` does nothing while it is stale, because
 the pending rebuild will index everything anyway. All built-in backends
 implement it; a backend without it is rebuilt after every change, as before.
+
+Memories the embedding service declines (``EmbeddingRefused``: a gateway that
+keeps notes about people from a remote model, say) are kept out of the vectors
+and found by keywords only; they are not sent again until their text, the
+embedding model or a ``reindex`` changes. An embedding service that is down
+does not fail a store or a search either: the vectors catch up once it is back.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import logging
 import math
+import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
 
 from .compression import CompressedVectors, TurboQuantCompressor
+from .providers import EmbeddingRefused
+
+logger = logging.getLogger(__name__)
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """The embedding service failed a moment ago; it is not asked again until
+    the backend's cool-down has passed (searches use the keyword index)."""
 
 # ------------------------------------------------------------------
 # Protocol
@@ -286,6 +307,8 @@ class EmbeddingBackend:
     # fixed auto-link cut for namespaces too small for the adaptive one;
     # calibrated on nomic-embed-text (related facts 0.51-0.57, unrelated 0.41)
     link_threshold = 0.6
+    # seconds the embedding service is left alone after it failed
+    cooldown = 60.0
 
     def __init__(
         self,
@@ -309,6 +332,11 @@ class EmbeddingBackend:
         # links with its text, then appends that same vector instead of
         # embedding the text a second time
         self._last_query: tuple[str, np.ndarray] | None = None
+        # memories the service refused to embed: id -> fingerprint of the
+        # text refused, so the same text is not sent again (keyword-only)
+        self._keyword_only: dict[str, str] = {}
+        self._refused_query: str | None = None
+        self._down_until = 0.0
 
     # -- convenience constructor ------------------------------------
 
@@ -348,9 +376,9 @@ class EmbeddingBackend:
             self._vectors = None
             self._compressed = None
             self._id_order = []
+            self._keyword_only = {}
             self._dirty = False
             return
-        self._id_order = list(ids)
 
         if self._embed_fn is None:
             raise RuntimeError(
@@ -358,9 +386,17 @@ class EmbeddingBackend:
                 "provided. Pass embed_fn when constructing or loading."
             )
 
-        self._vectors = self._embed(texts)
+        live = set(ids)
+        self._keyword_only = {k: v for k, v in self._keyword_only.items() if k in live}
+        # embedded first, swapped in after: a failure leaves the old index
+        kept, vectors = self._embed_rows(list(ids), list(texts))
+        self._id_order = kept
+        self._vectors = vectors
+        self._buf = None
         self._compressed = (
-            self._compressor.compress(self._vectors) if self._compressor is not None else None
+            self._compressor.compress(vectors)
+            if self._compressor is not None and vectors is not None
+            else None
         )
         self._embedder = embedder_id(self._embed_fn)
         self._dirty = False
@@ -376,6 +412,67 @@ class EmbeddingBackend:
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         norms = np.where(norms == 0, 1, norms)
         return vectors / norms
+
+    def _guarded_embed(self, texts: list[str]) -> np.ndarray:
+        """_embed, but a service that just failed is left alone for
+        ``cooldown`` seconds instead of being asked (and waited on) again."""
+        if time.monotonic() < self._down_until:
+            raise EmbeddingUnavailable("embedding service failed recently; retrying later")
+        try:
+            return self._embed(texts)
+        except EmbeddingRefused:
+            raise
+        except Exception:
+            self._down_until = time.monotonic() + self.cooldown
+            raise
+
+    def _embed_rows(
+        self, ids: list[str], texts: list[str]
+    ) -> tuple[list[str], np.ndarray | None]:
+        """Embed what the service accepts: (ids embedded, their vectors).
+        Texts it refuses are kept keyword-only and not sent again unchanged;
+        a batch with a refusal is retried text by text, so one note doesn't
+        keep the others out. Any other failure is raised."""
+        todo = [
+            (zid, t) for zid, t in zip(ids, texts)
+            if self._keyword_only.get(zid) != _fingerprint(t)
+        ]
+        kept: list[str] = []
+        rows: list[np.ndarray] = []
+        for start in range(0, len(todo), self.batch_size):
+            chunk = todo[start : start + self.batch_size]
+            try:
+                rows.append(self._guarded_embed([t for _, t in chunk]))
+                kept.extend(zid for zid, _ in chunk)
+                continue
+            except EmbeddingRefused as exc:
+                if len(chunk) == 1:
+                    self._refuse(chunk[0][0], chunk[0][1], exc)
+                    continue
+            for zid, t in chunk:
+                try:
+                    rows.append(self._guarded_embed([t]))
+                    kept.append(zid)
+                except EmbeddingRefused as one:
+                    self._refuse(zid, t, one)
+        for zid in kept:
+            self._keyword_only.pop(zid, None)
+        return kept, (np.vstack(rows) if rows else None)
+
+    def _refuse(self, zid: str, text: str, exc: Exception) -> None:
+        self._keyword_only[zid] = _fingerprint(text)
+        logger.info("memory %s kept keyword-only: %s", zid, exc)
+
+    def keyword_only_ids(self) -> list[str]:
+        """Memories the embedding service refused: found by keywords only."""
+        return list(self._keyword_only)
+
+    def retry_refused(self) -> None:
+        """Send refused memories again at the next build (``reindex``): after
+        a policy change, say."""
+        self._keyword_only = {}
+        self._refused_query = None
+        self._down_until = 0.0
 
     def _active_compressor(self) -> TurboQuantCompressor:
         if self._compressor is not None:
@@ -401,8 +498,11 @@ class EmbeddingBackend:
         last = self._last_query
         if len(texts) == 1 and last is not None and last[0] == texts[0]:
             vecs = last[1]
+            self._keyword_only.pop(ids[0], None)
         else:
-            vecs = self._embed(texts)
+            ids, vecs = self._embed_rows(list(ids), list(texts))
+            if vecs is None:
+                return
         empty = not self._id_order
         if self._vectors is not None or empty:
             self._vectors = vecs if empty or self._vectors is None else self._append_rows(vecs)
@@ -441,6 +541,8 @@ class EmbeddingBackend:
         """Drop the rows of *ids* — always, even while the index is stale, so
         a deleted memory's vector neither answers queries nor reaches disk."""
         drop = set(ids)
+        for zid in drop:
+            self._keyword_only.pop(zid, None)
         if not drop or not (drop & set(self._id_order)):
             return
         keep = [i for i, zid in enumerate(self._id_order) if zid not in drop]
@@ -474,8 +576,14 @@ class EmbeddingBackend:
             return None
         if self._last_query is not None and self._last_query[0] == text:
             q_vec = self._last_query[1]
+        elif self._refused_query == text:
+            raise EmbeddingRefused("embedding refused for this text")
         else:
-            q_vec = self._embed([text])
+            try:
+                q_vec = self._guarded_embed([text])
+            except EmbeddingRefused:
+                self._refused_query = text
+                raise
             self._last_query = (text, q_vec)
         if self._vectors is not None:
             return (self._vectors @ q_vec[0]).astype(np.float32)
@@ -531,7 +639,11 @@ class EmbeddingBackend:
             ).decode()
             result["vectors_shape"] = list(self._vectors.shape)
             result["id_order"] = self._id_order
-        if self._embedder and ("vectors" in result or "compressed_vectors" in result):
+        if self._keyword_only:
+            result["keyword_only"] = dict(self._keyword_only)
+        if self._embedder and (
+            "vectors" in result or "compressed_vectors" in result or self._keyword_only
+        ):
             result["embedder"] = self._embedder
 
         return result
@@ -555,7 +667,13 @@ class EmbeddingBackend:
 
         # Restore persisted vectors, unless another model made them
         id_order = data.get("id_order", [])
-        if not _same_embedder(data.get("embedder"), embed_fn):
+        same = _same_embedder(data.get("embedder"), embed_fn)
+        if same and isinstance(data.get("keyword_only"), dict):
+            # another model may well accept them: only kept for the same one
+            instance._keyword_only = {
+                str(k): str(v) for k, v in data["keyword_only"].items()
+            }
+        if not same:
             instance._dirty = True   # embedded again with this model on first use
         elif "compressed_vectors" in data:
             instance._compressed = CompressedVectors.from_dict(data["compressed_vectors"])
@@ -658,7 +776,7 @@ class HybridBackend:
             self._embedding.build_index(ids, texts)
 
     def add(self, ids: list[str], texts: list[str]) -> None:
-        self._tfidf.add(ids, texts)
+        self._tfidf.add(ids, texts)   # keyword half first: it never fails
         self._embedding.add(ids, texts)
 
     def remove(self, ids: list[str]) -> None:
@@ -669,6 +787,23 @@ class HybridBackend:
         # the vectors are what is persisted and costly to rebuild
         return self._embedding.indexed_ids()
 
+    def keyword_only_ids(self) -> list[str]:
+        return self._embedding.keyword_only_ids()
+
+    def retry_refused(self) -> None:
+        self._embedding.retry_refused()
+
+    def _semantic(self, call, *args):
+        """An embedding-side call; None when the service refused the text or
+        is down (the keyword half answers alone)."""
+        try:
+            return call(*args)
+        except EmbeddingRefused:
+            return None
+        except Exception as exc:  # noqa: BLE001 - keyword search still works
+            logger.warning("embedding search unavailable (%s); keyword results only", exc)
+            return None
+
     def _rrf(self, pairs: list[tuple[str, float]], weight: float) -> dict[str, float]:
         """Reciprocal-rank contribution of one backend's ranked results."""
         out: dict[str, float] = {}
@@ -678,7 +813,7 @@ class HybridBackend:
 
     def query(self, text: str) -> list[tuple[str, float]]:
         t = self._rrf(self._tfidf.query(text), self.tfidf_weight)
-        e = self._rrf(self._embedding.query(text), self.embedding_weight)
+        e = self._rrf(self._semantic(self._embedding.query, text) or [], self.embedding_weight)
         fused: dict[str, float] = dict(t)
         for zid, contrib in e.items():
             fused[zid] = fused.get(zid, 0.0) + contrib
@@ -686,12 +821,15 @@ class HybridBackend:
         return pairs
 
     def similarity_vector(self, text: str) -> tuple[list[str], np.ndarray] | None:
-        return self._embedding.similarity_vector(text) or self._tfidf.similarity_vector(text)
+        return (
+            self._semantic(self._embedding.similarity_vector, text)
+            or self._tfidf.similarity_vector(text)
+        )
 
     def find_similar(self, text: str, threshold: float) -> list[tuple[str, float]]:
         # Linking thresholds are calibrated on cosine similarity; use the
         # semantic backend, falling back to TF-IDF only if it has no vectors.
-        similar = self._embedding.find_similar(text, threshold)
+        similar = self._semantic(self._embedding.find_similar, text, threshold)
         if similar:
             return similar
         return self._tfidf.find_similar(text, threshold)

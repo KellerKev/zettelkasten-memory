@@ -29,6 +29,15 @@ import numpy as np
 # ------------------------------------------------------------------
 
 
+class EmbeddingRefused(RuntimeError):
+    """The embedding service declined these texts, as opposed to failing: a
+    gateway policy that keeps some content from a remote model, say. Asking
+    again gives the same answer, so it is not retried, and the backends keep
+    such a memory in the keyword index only instead of failing the store.
+
+    Raise it from your own ``embed_fn`` for the same treatment."""
+
+
 class _BaseProvider:
     """Shared retry / batching logic."""
 
@@ -57,6 +66,8 @@ class _BaseProvider:
         for attempt in range(self.max_retries):
             try:
                 return self._embed_batch(texts)
+            except EmbeddingRefused:
+                raise
             except Exception as exc:
                 last_err = exc
                 if attempt < self.max_retries - 1:
@@ -294,6 +305,7 @@ class OllamaEmbeddings(_BaseProvider):
         self.timeout = timeout
 
     def _embed_batch(self, texts: list[str]) -> np.ndarray:
+        import urllib.error
         import urllib.request
         import json as _json
 
@@ -447,11 +459,49 @@ class MalgraEmbeddings(_BaseProvider):
                 "Authorization": f"Bearer {bearer}",
             },
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = _json.loads(resp.read())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = _json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in self.REFUSAL_STATUS:
+                raise EmbeddingRefused(
+                    f"embedding refused (HTTP {exc.code}): {_reason(exc)}"
+                ) from exc
+            raise
 
-        items = sorted(data["data"], key=lambda x: x.get("index", 0))
+        # A gateway that blocks a request by policy may answer 200 with a
+        # message instead of vectors: that is a refusal, not a broken reply.
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list) or len(items) != len(texts):
+            raise EmbeddingRefused(f"embedding refused: {_reason(data)}")
+        items = sorted(items, key=lambda x: x.get("index", 0))
         return np.array([item["embedding"] for item in items], dtype=np.float32)
+
+    # client errors that are an answer about the content, not a fault
+    REFUSAL_STATUS = (400, 403, 422, 451)
+
+
+def _reason(body: Any) -> str:
+    """A short, printable reason from an error reply or a refusal body."""
+    import json as _json
+
+    if hasattr(body, "read"):
+        try:
+            body = _json.loads(body.read() or b"{}")
+        except Exception:  # noqa: BLE001
+            return "no reason given"
+    text = ""
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            text = str(err.get("message") or "")
+        elif isinstance(err, str):
+            text = err
+        choices = body.get("choices")
+        if not text and isinstance(choices, list) and choices:
+            msg = (choices[0] or {}).get("message") or {}
+            text = str(msg.get("content") or "")
+    return " ".join(text.split())[:200] or "no vectors in the reply"
 
 
 # ------------------------------------------------------------------

@@ -18,6 +18,7 @@ from .core import SearchResult, Zettel, ZettelMemory
 from .crypto import EncryptionError, KeyNotFoundError
 from .providers import (
     CohereEmbeddings,
+    EmbeddingRefused,
     MalgraEmbeddings,
     OllamaEmbeddings,
     OpenAIEmbeddings,
@@ -27,13 +28,14 @@ from .providers import (
 )
 from .storelock import StoreConflictError, StoreLockedError
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 __all__ = [
     "CamouflageCodec",
     "CamouflageError",
     "CohereEmbeddings",
     "CompressedVectors",
     "EmbeddingBackend",
+    "EmbeddingRefused",
     "EncryptionError",
     "FaissBackend",
     "HybridBackend",
