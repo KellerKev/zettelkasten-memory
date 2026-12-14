@@ -1786,6 +1786,8 @@ class ZettelMemory:
         journal = self._journal_of(path)
         jkey = str(journal.resolve())
         state, seen = self._journal_state(journal), self._journal_seen.get(jkey)
+        if seen is None and file_stamp(path) is None:
+            seen = (0, 0)  # no snapshot yet: everything in the journal belongs to the store
         if state == seen:
             return True
         if state is None:  # gone: fine if it held nothing this instance had read
@@ -1887,8 +1889,22 @@ class ZettelMemory:
         restored index (e.g. replayed from the journal) are embedded — only
         those, not the whole store.
         """
+        journal = Path(str(path) + ".jrnl")
         if not Path(path).exists():  # before locking: never create dirs for a missing store
-            raise FileNotFoundError(str(path))
+            if not (journal.exists() and journal.stat().st_size > 0):
+                raise FileNotFoundError(str(path))
+            # a store nobody has saved yet, only journaled: the journal is all of it (with
+            # default settings and backend, as nothing records others yet)
+            backend = None
+            if embed_fn is not None:
+                from .backends import EmbeddingBackend
+
+                backend = EmbeddingBackend(embed_fn)
+            mem = cls(backend=backend, camouflage=camouflage)
+            with store_lock(path):
+                mem._refresh_from_journal_only(Path(path), key)
+                mem._disk_stamps[mem._stamp_key(Path(path))] = None
+            return mem
         with store_lock(path):
             mem = cls._load_locked(Path(path), embed_fn=embed_fn, key=key, camouflage=camouflage)
             mem._disk_stamps[mem._stamp_key(Path(path))] = file_stamp(path)
@@ -1995,7 +2011,8 @@ class ZettelMemory:
             skey = self._stamp_key(path)
             current = file_stamp(path)
             if current is None:
-                return False
+                # no snapshot yet: a journal, if there is one, is the whole store
+                return self._refresh_from_journal_only(path, key)
             if skey in self._disk_stamps and current == self._disk_stamps[skey]:
                 journal = self._journal_of(path)
                 before = self._journal_seen.get(str(journal.resolve()))
@@ -2022,6 +2039,30 @@ class ZettelMemory:
             self._saved_version = self._version
             self._reconcile_index()
             return True
+
+    def _refresh_from_journal_only(self, path: Path, key: bytes | str | None) -> bool:
+        """Refresh a store that has a journal but no snapshot (nobody has saved it yet)."""
+        journal = self._journal_of(path)
+        jkey = str(journal.resolve())
+        if self._journal_state(journal) is None:
+            return False
+        before = self._journal_seen.get(jkey)
+        if before is None:
+            self._journal_seen[jkey] = (0, 0)  # never read: all of it is new to this instance
+        if self._catch_up_journal(path, key):
+            return self._journal_seen.get(jkey) != before
+        # rewritten (an erasure scrubbed it): build the store from the journal anew
+        if self.has_unsaved_changes:
+            raise StoreConflictError(
+                f"{journal} was rewritten by another writer and this instance has unsaved "
+                "changes; save or discard them first"
+            )
+        self._zettels = {}
+        self._journal_seen[jkey] = (0, 0)
+        self._catch_up_journal(path, key)
+        self._reconcile_index()
+        self._saved_version = self._version
+        return True
 
     @contextlib.contextmanager
     def transaction(

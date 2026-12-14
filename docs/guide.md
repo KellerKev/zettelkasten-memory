@@ -1255,6 +1255,11 @@ change is appended under the store's lock and the store itself is not rewritten
 until the journal outgrows `mem.journal_compact_bytes` (8 MiB). Then the
 transaction folds it into a new snapshot.
 
+A store does not need a snapshot first: a journaled store nobody has saved yet
+is its journal. Other processes see it in their transactions,
+`ZettelMemory.load()` reads it (with default settings, or an embedding backend
+when you pass `embed_fn`), and the first `save()` takes it in.
+
 ### Consolidation and visualization
 
 Merge near-duplicate memories with your own summariser, and export the link

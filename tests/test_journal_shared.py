@@ -169,3 +169,40 @@ def test_a_direct_save_keeps_what_others_journaled(tmp_path):
     assert {"journaled meanwhile", "added and saved without a transaction"} <= _contents(
         ZettelMemory.load(path)
     )
+
+
+def test_a_store_that_is_only_a_journal_is_seen_by_everyone(tmp_path):
+    """Nobody has saved the store yet; everything is in its journal."""
+    path = tmp_path / "memory.json"
+    a = ZettelMemory()
+    a.enable_journal(path)
+    with a.transaction(path):
+        a.add("the first memory, journaled only")
+    assert not path.exists()  # still no snapshot
+    b = ZettelMemory()
+    b.enable_journal(path)
+    with b.transaction(path):
+        assert "the first memory, journaled only" in _contents(b)
+        b.add("the second, from another process")
+    with a.transaction(path):
+        assert "the second, from another process" in _contents(a)
+    loaded = ZettelMemory.load(path)
+    assert _contents(loaded) == _contents(a)
+    assert loaded.search("second process")[0].zettel.content.startswith("the second")
+    # the first save takes the journal in: nothing is lost
+    plain = ZettelMemory()
+    plain.add("saved directly")
+    plain.save(path)
+    assert {
+        "the first memory, journaled only",
+        "the second, from another process",
+        "saved directly",
+    } <= _contents(ZettelMemory.load(path))
+    with a.transaction(path):  # the snapshot appeared: read anew
+        assert "saved directly" in _contents(a)
+
+
+def test_a_missing_store_without_a_journal_is_still_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        ZettelMemory.load(tmp_path / "nothing.json")
+    assert not (tmp_path / "nothing.json.lock").exists()
