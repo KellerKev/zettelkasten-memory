@@ -752,17 +752,31 @@ def sign_result(msg: dict, *, hmac_secret: Optional[str] = None, private_key_pem
 
 
 class ResultInbox:
-    """Sender side of §9: tickets this node issued, and the results it accepted (§9.3)."""
+    """Sender side of §9: tickets this node issued, and the results it accepted (§9.3), polled
+    (:func:`poll_results`) or pushed to it (``federated_result``). A ticket is forgotten once
+    its ``accept_until`` has passed; at most ``max_open`` tickets per worker are open at once."""
 
-    def __init__(self, node_id: str, validator: "ProofValidator") -> None:
+    def __init__(self, node_id: str, validator: "ProofValidator", *, max_open: int = 1_000) -> None:
         self.node_id = node_id
         self.validator = validator
+        self.max_open = max_open
         self.tickets: dict[str, dict] = {}
 
-    def issue(self, worker: str, task_hash: str, reply: dict) -> None:
+    def issue(self, worker: str, task_hash: str, reply: dict, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        for ticket in [t for t, r in self.tickets.items()
+                       if r["accept_until"] + RESULT_CLOCK_SKEW < now]:
+            del self.tickets[ticket]
+        if sum(1 for r in self.tickets.values() if r["worker"] == worker and not r["final"]) \
+                >= self.max_open:
+            raise ValueError(f"{self.max_open} reply tickets to {worker} are open already")
         self.tickets[reply["ticket"]] = {"worker": worker, "task_hash": task_hash,
                                          "accept_until": float(reply["accept_until"]),
+                                         "modes": list(reply.get("modes") or ["pull"]),
                                          "last": 0, "final": False, "results": []}
+
+    def forget(self, ticket: str) -> None:
+        self.tickets.pop(ticket, None)
 
     def after(self, ticket: str) -> int:
         record = self.tickets.get(ticket)
@@ -781,6 +795,29 @@ class ResultInbox:
             record["results"].append(msg)
             accepted.append(msg)
         return accepted
+
+    def accept_push(self, signed_results: list, from_node: str,
+                    now: Optional[float] = None) -> Optional[int]:
+        """Results a worker pushed (``federated_result``, §9.4), all for one ticket: accepts them
+        in order up to the first that fails its checks, and answers the highest seq accepted so
+        far (None: none yet), which acknowledges up to it. Raises only when the push brought
+        nothing new and something in it failed, so a worker resends from the answer."""
+        tickets = {s.get("result", {}).get("ticket") if isinstance(s, dict) and
+                   isinstance(s.get("result"), dict) else None for s in signed_results}
+        if len(tickets) != 1 or None in tickets:
+            raise ValueError("a push carries results for one ticket")
+        ticket = tickets.pop()
+        before, error = self.after(ticket), None
+        for signed in signed_results:
+            try:
+                self.accept([signed], from_node, now)
+            except ValueError as exc:
+                error = exc
+                break
+        last = self.after(ticket)
+        if error is not None and last == before:
+            raise error
+        return last or None
 
     def check(self, signed, from_node: Optional[str], now: float):
         if not isinstance(signed, dict) or not isinstance(signed.get("result"), dict):
@@ -825,6 +862,20 @@ def open_session_payload(key: bytes, enc: dict, session_id: str) -> dict:
         raise ValueError("nonce must be 12 bytes")
     return json.loads(decrypt_session(key, nonce, bytes.fromhex(enc.get("encrypted_data", "")),
                                       bytes.fromhex(enc.get("tag", "")), session_id))
+
+
+async def push_results(invoke, node_id: str, target_node: str, signed_results: list) -> Optional[int]:
+    """Worker side of ``federated_result`` (§9.4) over ``invoke(tool_name, **params)`` connected
+    to the node that sent the task: a fresh key exchange, then the encrypted push. Returns the
+    highest seq the sender accepted, which acknowledges up to it (None: nothing accepted)."""
+    ephemeral, my_pub_hex = initiator_ecdh_start()
+    ke = await invoke("federated_key_exchange", peer_node=node_id, peer_pub_hex=my_pub_hex)
+    key = initiator_ecdh_finish(ephemeral, ke["peer_pub_hex"], node_id, target_node)
+    sid = session_id_for(node_id, target_node)
+    enc = encrypt_request(key, sid, {"results": list(signed_results)})
+    answer = await invoke("federated_result", from_node=node_id, encrypted_request=enc)
+    accepted = open_session_payload(key, answer, sid).get("accepted")
+    return accepted if isinstance(accepted, int) and not isinstance(accepted, bool) else None
 
 
 async def poll_results(invoke, node_id: str, target_node: str, ticket: str, *, after: int = 0,
@@ -901,6 +952,22 @@ class FederationReceiver:
         except (TypeError, ValueError):
             raise ValueError("after and wait are numbers") from None
         return from_node, ticket, after, wait
+
+    def open_push(self, params: dict) -> tuple:
+        """A ``federated_result`` request: (from_node, the signed results)."""
+        from_node = params.get("from_node")
+        enc = params.get("encrypted_request")
+        if not from_node or not isinstance(enc, dict):
+            raise ValueError("federated_result requires from_node and encrypted_request")
+        key = self.sessions.get(from_node)
+        if key is None:
+            raise ValueError("no ECDH session for sender (federated_key_exchange required first)")
+        results = open_session_payload(key, enc, session_id_for(self.node_id, from_node)).get("results")
+        if not isinstance(results, list) or not results:
+            raise ValueError("federated_result requires a non-empty list of results")
+        if len(results) > MAX_RESULTS_KEPT:
+            raise ValueError(f"at most {MAX_RESULTS_KEPT} results per push")
+        return from_node, results
 
     def seal(self, from_node: str, payload: dict) -> dict:
         """Encrypt an answer under the session with ``from_node``."""
@@ -1063,7 +1130,9 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
                           hmac_secret: Optional[str] = None, private_key_pem=None,
                           context: Optional[DelegationContext] = None,
                           scope: Optional[dict] = None, ttl: Optional[float] = None,
-                          reply: Optional[dict] = None) -> Any:
+                          reply: Optional[dict] = None, inbox: Optional[ResultInbox] = None,
+                          reply_until: Optional[float] = None,
+                          reply_modes=("pull",)) -> Any:
     """Sender side of A2A federation over an ``invoke(tool_name, **params)``
     transport (e.g. :meth:`SMCPClient.invoke_tool`). Runs the ECDH key exchange,
     signs a delegation link and a forwarding proof, GCM-encrypts the request, and
@@ -1073,7 +1142,11 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
     forwarded request arrived with (``metadata["delegation_context"]``) to delegate further.
     ``scope`` narrows what ``target_node`` may do (None keeps the current scope); ``ttl``
     shortens how long it may. A token without federation claims (permissions, exp) is forwarded
-    without a chain, as older nodes did."""
+    without a chain, as older nodes did.
+
+    ``inbox`` (§9): send a new reply ticket (``reply_until``, ``reply_modes``; or the ``reply``
+    given) and issue it there before the request leaves, so results polled or pushed for it are
+    accepted. The ticket is in the answer's ``reply``; it is forgotten again if the call fails."""
     if context is None:
         if client_jwt is None:
             raise ValueError("forward_request needs a client_jwt or a delegation context")
@@ -1089,6 +1162,9 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
         chain = context.chain + [link]
     elif scope is not None:
         raise ValueError("narrowing a scope needs a client token with federation claims")
+
+    if inbox is not None and reply is None:
+        reply = new_reply(node_id, accept_until=reply_until, modes=reply_modes)
 
     ephemeral, my_pub_hex = initiator_ecdh_start()
     ke = await invoke("federated_key_exchange", peer_node=node_id, peer_pub_hex=my_pub_hex)
@@ -1114,4 +1190,11 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
     if reply:
         payload["reply"] = reply  # §9: results come back for this ticket
     enc = encrypt_request(key, session_id_for(node_id, target_node), payload)
-    return await invoke("federated_forward", from_node=node_id, encrypted_request=enc)
+    if inbox is None or not reply:
+        return await invoke("federated_forward", from_node=node_id, encrypted_request=enc)
+    inbox.issue(target_node, signed["proof"]["task_hash"], reply)
+    try:
+        return await invoke("federated_forward", from_node=node_id, encrypted_request=enc)
+    except BaseException:
+        inbox.forget(reply["ticket"])
+        raise

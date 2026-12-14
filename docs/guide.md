@@ -753,7 +753,20 @@ Results are kept with the hub's (encrypted) state across restarts. Only the node
 the ticket names may fetch them, and a result carries no authority. This node
 signs results with `ZETTEL_SMCP_FEDERATION_KEY` (PS256), or else with
 `ZETTEL_SMCP_FEDERATION_HMAC_SECRET`. `"wait"` on `agent` and `agent_status` stays
-for senders without §9. Tested against the smcp reference sender (results) and
+for senders without §9.
+
+**Results pushed back to this node.** When this node is the sender, a Python
+program that runs the server forwards with
+`forward_request(..., inbox=server.federation_results, reply_modes=("pull", "push"))`:
+the ticket is issued into the server's inbox before the request leaves. A worker
+that pushes calls `federated_result` here (listed in discovery when federation is
+on) over a session it opens itself. Each result is checked as §9.3 says (this
+node's ticket, from the node the task went to, for that task, signed by it, next
+in line); the answer is the highest seq accepted, which acknowledges up to it. A
+push is taken up to its first bad result, so a worker resends from the answer.
+`await server.wait_results(ticket, after, timeout)` returns the accepted results,
+waiting for a push. The inbox lives in the process that issued the ticket, so with
+several processes, push to that one or poll. Tested against the smcp reference sender (results) and
 the rixi agent's sender (SMCP 4.0 and 3, PS256 proofs, delegation chains). Several server processes
 sharing one store also share the record of used forwarding proofs, so a proof
 cannot be replayed to another replica.

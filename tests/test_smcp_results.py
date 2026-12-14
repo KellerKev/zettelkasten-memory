@@ -277,3 +277,129 @@ def test_results_survive_a_restart(tmp_path):
     again = _server(tmp_path, issuer=issuer)
     got = again.hub.result_poll(ack["reply"]["ticket"], 0, "nodeA")
     assert [r["result"]["status"] for r in got["results"]] == ["done"]
+
+
+# -- results pushed to this node (federated_result, §9.4) ----------------------------------------
+
+
+def _result(ticket, task_hash, seq, status, *, frm="nodeB", to="nodeA", secret=SECRET, **kw):
+    msg = fed.result_message(ticket, task_hash, frm, to, seq, status, **kw)
+    return fed.sign_result(msg, hmac_secret=secret)
+
+
+def test_a_push_is_taken_up_to_the_first_bad_result():
+    box = fed.ResultInbox("nodeA", fed.ProofValidator("nodeA", SECRET))
+    reply = fed.new_reply("nodeA", modes=("pull", "push"))
+    t = reply["ticket"]
+    box.issue("nodeB", "h" * 64, reply)
+    one, two = _result(t, "h" * 64, 1, "accepted"), _result(t, "h" * 64, 2, "running")
+    forged = _result(t, "h" * 64, 3, "done", secret="not-the-secret")
+    assert box.accept_push([one, two, forged], "nodeB") == 2  # 3 is not accepted, 1 and 2 are
+    assert box.accept_push([one, two], "nodeB") == 2           # a resend: acknowledged again
+    with pytest.raises(ValueError):
+        box.accept_push([forged], "nodeB")                      # nothing new and a bad one
+    with pytest.raises(ValueError, match="where 3 belongs"):
+        box.accept_push([_result(t, "h" * 64, 4, "done")], "nodeB")
+    with pytest.raises(ValueError, match="not from the node"):
+        box.accept_push([_result(t, "h" * 64, 3, "done")], "nodeC")
+    other = fed.new_reply("nodeA")
+    box.issue("nodeB", "g" * 64, other)
+    with pytest.raises(ValueError, match="one ticket"):
+        box.accept_push([_result(t, "h" * 64, 3, "done"),
+                         _result(other["ticket"], "g" * 64, 1, "done")], "nodeB")
+    assert box.accept_push([_result(t, "h" * 64, 3, "done", result="ok")], "nodeB") == 3
+    assert box.tickets[t]["final"] and [m["seq"] for m in box.tickets[t]["results"]] == [1, 2, 3]
+
+
+def test_an_inbox_forgets_expired_tickets_and_caps_open_ones():
+    box = fed.ResultInbox("nodeA", fed.ProofValidator("nodeA", SECRET), max_open=2)
+    first = fed.new_reply("nodeA", accept_until=time.time() + 10)
+    box.issue("nodeB", "h" * 64, first)
+    box.issue("nodeB", "h" * 64, fed.new_reply("nodeA"))
+    with pytest.raises(ValueError, match="open already"):
+        box.issue("nodeB", "h" * 64, fed.new_reply("nodeA"))
+    box.issue("nodeC", "h" * 64, fed.new_reply("nodeA"))  # the cap is per worker
+    box.issue("nodeB", "h" * 64, fed.new_reply("nodeA"), now=time.time() + 100)
+    assert first["ticket"] not in box.tickets
+
+
+def test_forward_request_issues_the_ticket_and_forgets_it_when_the_call_fails():
+    box = fed.ResultInbox("nodeA", fed.ProofValidator("nodeA", SECRET))
+    issuer = _issuer()
+
+    async def failing(tool, **params):
+        if tool == "federated_key_exchange":
+            _, pub = fed.initiator_ecdh_start()
+            return {"peer_pub_hex": pub}
+        assert len(box.tickets) == 1  # issued before the request left
+        raise ConnectionError("gone")
+
+    with pytest.raises(ConnectionError):
+        asyncio.run(fed.forward_request(failing, "nodeA", "nodeB", {"type": "agent", "to": "x"},
+                                        _token(issuer[0]), hmac_secret=SECRET, inbox=box))
+    assert box.tickets == {}
+
+
+def test_a_worker_pushes_results_back_to_the_node_that_forwarded(tmp_path):
+    """Zettel A forwards a hub task to zettel B with a push ticket from its own inbox; B's
+    signed results are pushed back to A over a connection to A, which checks and keeps them."""
+    issuer = _issuer()
+    a = _server(tmp_path / "a", issuer=issuer, node_id="nodeA")
+    b = _server(tmp_path / "b", issuer=issuer, node_id="nodeB")
+    seen = {}
+
+    with serving(a, b) as (port_a, port_b):
+
+        async def go():
+            async with (
+                SMCPClient(f"ws://127.0.0.1:{port_b}", "key-peer", server_key=_pin(b)) as to_b,
+                SMCPClient(f"ws://127.0.0.1:{port_a}", "key-peer", server_key=_pin(a)) as to_a,
+            ):
+
+                async def invoke_b(tool, **params):
+                    return await to_b.call_tool(tool, params)
+
+                async def invoke_a(tool, **params):
+                    return await to_a.call_tool(tool, params)
+
+                assert "federated_result" in await to_a.tools()
+                task = {"type": "agent", "to": "bob", "task": "rotate the logs"}
+                ack = await fed.forward_request(
+                    invoke_b, "nodeA", "nodeB", task, _token(issuer[0]), hmac_secret=SECRET,
+                    inbox=a.federation_results, reply_modes=("pull", "push"),
+                )
+                ticket = ack["reply"]["ticket"]
+                waiting = asyncio.ensure_future(a.wait_results(ticket, timeout=10))
+                b.hub.call("bob", "agent_task_update",
+                           {"task_id": ack["result"]["task_id"], "status": "running"})
+                b.hub.call("bob", "agent_task_update",
+                           {"task_id": ack["result"]["task_id"], "status": "done",
+                            "result": "rotated"})
+                signed = b.hub.result_poll(ticket, 0, "nodeA")["results"]
+                seen["first"] = await fed.push_results(invoke_a, "nodeB", "nodeA", signed[:1])
+                seen["woke"] = [m["status"] for m in await waiting]
+                seen["all"] = await fed.push_results(invoke_a, "nodeB", "nodeA", signed)
+                seen["again"] = await fed.push_results(invoke_a, "nodeB", "nodeA", signed)
+                # a worker that is not the one the task went to, under its own session
+                with pytest.raises(SMCPError, match="not from the node"):
+                    await fed.push_results(invoke_a, "nodeC", "nodeA", signed)
+                # a ticket that asked for pull only takes no push
+                pull_only = await fed.forward_request(
+                    invoke_b, "nodeA", "nodeB", {"type": "agent", "to": "bob", "task": "t"},
+                    _token(issuer[0]), hmac_secret=SECRET, inbox=a.federation_results,
+                )
+                b.hub.call("bob", "agent_task_update",
+                           {"task_id": pull_only["result"]["task_id"], "status": "running"})
+                more = b.hub.result_poll(pull_only["reply"]["ticket"], 0, "nodeA")["results"]
+                with pytest.raises(SMCPError, match="poll only"):
+                    await fed.push_results(invoke_a, "nodeB", "nodeA", more)
+                return ticket
+
+        ticket = asyncio.run(go())
+    record = a.federation_results.tickets[ticket]
+    assert seen["first"] == 1 and seen["woke"] == ["running"]
+    assert seen["all"] == seen["again"] == len(record["results"])
+    assert [m["status"] for m in record["results"]] == ["running", "done"]
+    assert record["final"] and record["results"][-1]["result"] == "rotated"
+    events = [e for e in a.hub.audit.tail(200) if e["event"] == "federated_result"]
+    assert events and events[-1]["final"] is True

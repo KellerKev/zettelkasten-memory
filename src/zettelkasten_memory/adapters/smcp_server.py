@@ -463,9 +463,23 @@ class ZettelSMCPServer:
             from zettelkasten_memory.adapters.smcp_federation import SharedNonces
 
             self._fed_nonces = SharedNonces(f"{persist_path}.fednonces")
-        # calls waiting for something: "mail:<agent>" / "task:<id>" -> [(loop, future)]
+        # calls waiting for something: "mail:<agent>" / "task:<id>" / "result:<ticket>"
+        # -> [(loop, future)]
         self._waiters: dict[str, list] = {}
         self.hub = self._build_hub() if config.hub_enabled else None
+        # A2A §9, sender side: reply tickets this node sent with tasks it forwarded (pass it to
+        # forward_request(inbox=...)), and the results accepted for them, whether polled or
+        # pushed here with federated_result. Held by this process, in memory.
+        self.federation_results = None
+        if config.federation_enabled:
+            from zettelkasten_memory.adapters.smcp_federation import ProofValidator, ResultInbox
+
+            validator = ProofValidator(config.node_id,
+                                       config.federation_hmac_secret or self._jwt_secret,
+                                       config.federation_strict)
+            for nid, pem in config.federation_peer_keys.items():
+                validator.register_peer_public_key(nid, pem)
+            self.federation_results = ResultInbox(config.node_id, validator)
 
     def _token_secret(self) -> str:
         """The session-token key when none is configured, the same in every process that
@@ -578,6 +592,22 @@ class ZettelSMCPServer:
             if left <= 0:
                 return
             await self._wait_for(wait.key, left)
+
+    async def wait_results(self, ticket: str, after: int = 0, timeout: float = 25.0) -> list:
+        """The results accepted for one of this node's reply tickets after seq ``after``,
+        waiting up to ``timeout`` seconds for one to be pushed here (A2A §9)."""
+        inbox = self.federation_results
+        if inbox is None:
+            raise ValueError("federation is not enabled on this node")
+
+        def new() -> list:
+            record = inbox.tickets.get(ticket)
+            return [m for m in record["results"] if m["seq"] > after] if record else []
+
+        deadline = time.monotonic() + timeout
+        while not new() and (left := deadline - time.monotonic()) > 0:
+            await self._wait_for(f"result:{ticket}", left)
+        return new()
 
     def _sign_result(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Sign a §9 result message with this node's proof key (PS256), else the federation's
@@ -813,6 +843,16 @@ class ZettelSMCPServer:
             }
             for name, spec in _tools.TOOL_SPECS.items()
         }
+        if self.config.federation_enabled:
+            # A2A §9: results pushed back for the tasks this node forwarded with a reply ticket
+            capabilities["federated_result"] = {
+                "name": "federated_result",
+                "description": "Results pushed back by a node this one forwarded a task to with "
+                               "a reply ticket (SMCP A2A §9)",
+                "parameters": {"from_node": {"type": "string", "required": True},
+                               "encrypted_request": {"type": "object", "required": True}},
+                "auth_required": True,
+            }
         if self.config.federation_enabled and self.hub is not None:
             # A2A §9: a sender learns here that results come back for its reply tickets
             capabilities["federated_result_poll"] = {
@@ -897,6 +937,8 @@ class ZettelSMCPServer:
         # provide the cross-node authorization.
         if tool_name == "federated_result_poll":
             return self._result_poll(message, dict(payload.get("parameters") or {}), fed)
+        if tool_name == "federated_result":
+            return self._result_push(message, dict(payload.get("parameters") or {}), fed)
         if tool_name in ("federated_key_exchange", "federated_forward"):
             if not self.config.federation_enabled or fed is None:
                 return self._error(message["id"], "federation not enabled on this node")
@@ -1026,6 +1068,35 @@ class ZettelSMCPServer:
             return reply(got)
         return _Wait(f"task:{got['task_id']}", wait,
                      lambda: self.hub.has_results(ticket, after), reply)
+
+    def _result_push(self, message: dict[str, Any], params: dict[str, Any], fed) -> dict[str, Any]:
+        """``federated_result`` (A2A §9.4): results a worker pushes back for a task this node
+        forwarded to it with a reply ticket that allows push. Each is checked as §9.3 says
+        (this node's ticket, from that worker, for that task, signed by it, next in line); the
+        answer is the highest seq accepted, which acknowledges up to it."""
+        inbox = self.federation_results
+        if not self.config.federation_enabled or fed is None or inbox is None:
+            return self._error(message["id"], "federation results are not taken on this node")
+        try:
+            from_node, results = fed.open_push(params)
+            ticket = (results[0].get("result") or {}).get("ticket") \
+                if isinstance(results[0], dict) else None
+            record = inbox.tickets.get(ticket)
+            if record is not None and "push" not in record["modes"]:
+                raise ValueError("this ticket takes results by poll only")
+            before = inbox.after(ticket) if ticket else 0
+            accepted = inbox.accept_push(results, from_node)
+            sealed = fed.seal(from_node, {"accepted": accepted})
+        except ValueError as exc:
+            return self._error(message["id"], f"federation error: {exc}")
+        if accepted and accepted > before:
+            self._wake(f"result:{ticket}")
+            if self.hub is not None:
+                self.hub.audit.record("federated_result", agent=f"node:{from_node}",
+                                      ticket=ticket[:12], seq=accepted,
+                                      final=inbox.tickets[ticket]["final"])
+        return self._reply("tool_response", {"tool_name": "federated_result",
+                                             "result": sealed, "status": "success"})
 
     def _is_document(self, namespace: str) -> bool:
         """Whether `namespace` is a document namespace (matches a configured prefix)."""

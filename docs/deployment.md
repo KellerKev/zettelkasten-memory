@@ -319,7 +319,10 @@ how it is going (`{"type": "agent_status", "task_id": ...}`). The sender
 appears as `node:<node id>/<user>`, which policy rules can name. A sender that
 forwards the task with a reply ticket (SMCP A2A §9) gets every change back as a
 result signed by this node (set `ZETTEL_SMCP_FEDERATION_KEY` to its RSA proof
-key), fetched with `federated_result_poll` over its own connection. A sender
+key), fetched with `federated_result_poll` over its own connection. The other
+way round, for a task this node forwarded with a push ticket, the worker can push
+the results here with `federated_result` (see the
+[guide](guide.md#a2a-federation-receiver)). A sender
 without §9 can wait instead: `"wait": 20` on an `agent` task holds the answer
 until the task is finished (or 25 seconds at most), and on `agent_status` until
 the task changes after `"after"` (the `updated_at` the sender last saw).

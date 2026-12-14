@@ -201,6 +201,10 @@ message-freshness window, and per-connection replay rejection.
   reply ticket and one task, and numbered. A reply ticket is bound to the
   forwarding proof, so a relay cannot swap it, and only the node it names may
   fetch the results. A result carries no client token and grants nothing.
+  Results pushed to this node (`federated_result`) are kept only for reply
+  tickets it issued itself with push allowed, only from the node the task went
+  to, and only after the same checks: signature (a peer with a registered proof
+  key must sign PS256), task, ticket lifetime and an unbroken sequence.
 
 The stdio MCP server has *no authentication by design* — its trust boundary
 is the local process/user running it (the standard MCP model). Do not expose
