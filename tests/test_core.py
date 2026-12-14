@@ -730,3 +730,43 @@ def test_save_load_backward_compat_no_vectors(tmp_path, ollama_embed_fn):
     assert loaded._backend.needs_rebuild
     results = loaded.search("APIs")
     assert isinstance(results, list)
+
+
+# ------------------------------------------------------------------
+# Re-indexing after an embedding model change
+# ------------------------------------------------------------------
+
+
+def _other_model(texts):
+    """Another 'model': a different vector size, so the old rows can't be reused."""
+    base = _fake_embed(texts)
+    return np.concatenate([base[:, ::-1], np.full((len(texts), 2), 0.5, dtype=np.float32)], axis=1)
+
+
+def test_reindex_switches_the_embedding_model(tmp_path):
+    from zettelkasten_memory import HybridBackend
+
+    path = tmp_path / "memory.json"
+    mem = ZettelMemory(backend=HybridBackend(embed_fn=_fake_embed))
+    mem.add("PostgreSQL is the primary database")
+    mem.add("We deploy with Docker on Fridays")
+    mem.save(path)
+    mem.enable_journal(path)  # a re-index is not journaled: the transaction must save it
+
+    with mem.transaction(path):
+        assert mem.reindex(HybridBackend(embed_fn=_other_model)) == 2
+    assert not mem.has_unsaved_changes
+
+    loaded = ZettelMemory.load(path, embed_fn=_other_model)
+    assert loaded._backend._embedding._vectors.shape == (2, len(_HYBRID_VOCAB) + 2)
+    assert not loaded._backend._embedding.needs_rebuild  # the new vectors were saved
+    assert "PostgreSQL" in loaded.search("database", limit=1)[0].zettel.content
+
+
+def test_reindex_without_a_backend_and_on_an_empty_store():
+    mem = ZettelMemory(backend=EmbeddingBackend(embed_fn=_fake_embed))
+    assert mem.reindex() == 0
+    mem.add("Docker deploy notes")
+    assert mem.reindex() == 1
+    assert mem.has_unsaved_changes
+    assert mem.search("docker", limit=1)[0].zettel.content == "Docker deploy notes"

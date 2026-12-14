@@ -1293,6 +1293,25 @@ class ZettelMemory:
         }
 
     @_synchronized
+    def reindex(self, backend: SearchBackend | None = None) -> int:
+        """Index every memory again, from scratch: after changing the embedding
+        model, whose vectors can't be compared with the old ones (and may not
+        even have the same size). With *backend* (for example one built with the
+        new embedding function) that backend is used from now on. Returns how
+        many memories were indexed.
+
+        Links between memories are kept. The store now has unsaved changes:
+        save it, or call this inside :meth:`transaction`, which saves on the way
+        out (also with a journal, which does not record a re-index).
+        """
+        if backend is not None:
+            self._backend = backend
+        self._backend.needs_rebuild = True
+        self._rebuild_index_if_needed()
+        self._version += 1
+        return len(self._zettels)
+
+    @_synchronized
     def namespace_stats(self, namespace: str) -> dict[str, Any]:
         """Statistics scoped to a single *namespace*.
 
