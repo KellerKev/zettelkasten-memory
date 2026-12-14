@@ -1273,6 +1273,12 @@ is its journal. Other processes see it in their transactions,
 `ZettelMemory.load()` reads it (with default settings, or an embedding backend
 when you pass `embed_fn`), and the first `save()` takes it in.
 
+A direct `save()` from a process that is behind raises `StoreConflictError`
+instead of writing what it last saw: also when another process wrote the first
+snapshot of a store this one saw as a journal only, and when another process's
+erasure rewrote the journal (saving could bring the erased memory back). Call
+`refresh()` (or use `transaction()`) and save again.
+
 ### Consolidation and visualization
 
 Merge near-duplicate memories with your own summariser, and export the link

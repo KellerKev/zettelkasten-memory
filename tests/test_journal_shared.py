@@ -206,3 +206,53 @@ def test_a_missing_store_without_a_journal_is_still_missing(tmp_path):
     with pytest.raises(FileNotFoundError):
         ZettelMemory.load(tmp_path / "nothing.json")
     assert not (tmp_path / "nothing.json.lock").exists()
+
+
+def test_a_stale_save_cannot_overwrite_the_first_snapshot(tmp_path):
+    """Two processes start on a store that is only a journal; one writes the first
+    snapshot. The other's save must not replace it with what it last saw."""
+    from zettelkasten_memory import StoreConflictError
+
+    path = tmp_path / "memory.json"
+    a, b = ZettelMemory(), ZettelMemory()
+    a.enable_journal(path)
+    b.enable_journal(path)
+    with a.transaction(path):
+        a.add("from A")
+    with b.transaction(path):
+        b.add("from B")
+        temporary = b.add("temporary")
+    with a.transaction(path):
+        assert a.delete(temporary.id)
+    a.save(path)  # the first snapshot; the journal is folded in and emptied
+    with pytest.raises(StoreConflictError):
+        b.save(path)  # b still holds "temporary"
+    assert _contents(ZettelMemory.load(path)) == {"from A", "from B"}
+    with b.transaction(path):  # read anew, then it works as usual
+        assert _contents(b) == {"from A", "from B"}
+        b.add("from B again")
+    assert _contents(ZettelMemory.load(path)) == {"from A", "from B", "from B again"}
+
+
+def test_a_stale_save_cannot_bring_back_an_erased_memory(tmp_path):
+    """An erasure rewrites the journal, not the snapshot: a save from a process that
+    still holds the erased memory must not write it back."""
+    from zettelkasten_memory import StoreConflictError
+
+    path = tmp_path / "memory.json"
+    ZettelMemory().save(path)
+    a, b = _journaled(path), _journaled(path)
+    with a.transaction(path):
+        secret = a.add("call Jane on 555-0100")
+        a.add("the office is closed Monday")
+    with b.transaction(path):
+        assert secret.id in b._zettels
+    with a.transaction(path):
+        assert a.delete(secret.id)
+    with pytest.raises(StoreConflictError):
+        b.save(path)
+    assert "555-0100" not in path.read_text()
+    b.refresh(path)
+    assert secret.id not in b._zettels
+    b.save(path)
+    assert _contents(ZettelMemory.load(path)) == {"the office is closed Monday"}

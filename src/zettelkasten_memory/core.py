@@ -1776,6 +1776,14 @@ class ZettelMemory:
                     "or wrote it; saving would discard that change. Use transaction() to "
                     "share a store between processes, or save(force=True) to overwrite"
                 )
+            if not force and skey in self._disk_stamps and not self._catch_up_journal(path, key):
+                # Another writer rewrote the journal (an erasure scrubbed it) since this
+                # instance read it: what this instance holds may be what was erased.
+                raise StoreConflictError(
+                    f"{self._journal_of(path)} was rewritten by another writer since this "
+                    "instance read it; saving could bring back what was erased. refresh() "
+                    "first, or save(force=True) to overwrite"
+                )
             self._save_locked(path, encrypt=encrypt, key=key)
             self._disk_stamps[skey] = file_stamp(path)
             self._saved_version = self._version
@@ -2011,7 +2019,10 @@ class ZettelMemory:
             skey = self._stamp_key(path)
             current = file_stamp(path)
             if current is None:
-                # no snapshot yet: a journal, if there is one, is the whole store
+                # no snapshot yet: a journal, if there is one, is the whole store. Remember
+                # that this instance saw it so, so a save notices when another process
+                # writes the first snapshot meanwhile.
+                self._disk_stamps[skey] = None
                 return self._refresh_from_journal_only(path, key)
             if skey in self._disk_stamps and current == self._disk_stamps[skey]:
                 journal = self._journal_of(path)
