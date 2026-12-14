@@ -638,6 +638,12 @@ wrote it and saves if it changed anything, so several MCP servers (one per
 editor session, say) can share one store without losing each other's writes.
 See [Several agents, one store](#several-agents-one-store).
 
+The server (and the SMCP bridge, `smcp_client mcp`) is built on the MCP Python
+SDK 2.x (`mcp>=2.2,<3`). It speaks the current MCP version, **2026-07-28**
+(stateless: no handshake, `server/discover`), to clients that use it, and the
+`initialize` versions 2025-11-25 back to 2024-11-05 to the clients that do not,
+so existing editors and malgra's stdio client keep working unchanged.
+
 ---
 
 ## SMCP Server (secure, multi-tenant)

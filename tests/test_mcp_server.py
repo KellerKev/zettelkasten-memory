@@ -10,7 +10,7 @@ import json
 import pytest
 
 try:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     _HAS_MCP = True
 except ImportError:
@@ -52,11 +52,10 @@ def mcp_server_compressed(tmp_path, ollama_embed_fn):
     return create_mcp_server(persist_path=persist, name="test-zettel-compressed", backend=backend)
 
 
-async def call_tool(server: FastMCP, name: str, arguments: dict | None = None) -> str:
+async def call_tool(server: MCPServer, name: str, arguments: dict | None = None) -> str:
     """Call an MCP tool and return the text content."""
     result = await server.call_tool(name, arguments or {})
-    content_list = result[0] if isinstance(result, tuple) else result
-    return content_list[0].text
+    return result.content[0].text
 
 
 # ------------------------------------------------------------------
@@ -509,3 +508,35 @@ def test_embedding_store_served_hybrid_keeps_its_vectors(tmp_path):
     assert isinstance(served._backend, HybridBackend)
     served.search("alpha", record_access=False)
     assert calls == ["alpha"]  # only the query was embedded
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_stdio_server_in_both_mcp_eras(tmp_path, mode):
+    """The server as malgra and editors run it (a stdio child process), for a
+    2026-07-28 client and for one that uses the initialize handshake."""
+    import asyncio
+    import os
+    import sys
+
+    from mcp import StdioServerParameters
+    from mcp.client import Client
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ZETTEL_")}
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "zettelkasten_memory.adapters.mcp_server", "--persist", str(tmp_path / "m.json")],
+        env=env,
+    )
+
+    async def go():
+        async with Client(params, mode=mode) as client:
+            version = client.protocol_version
+            names = [t.name for t in (await client.list_tools()).tools]
+            await client.call_tool("memory_store", {"content": "kafka retention is seven days"})
+            found = await client.call_tool("memory_search", {"query": "kafka retention"})
+            return version, names, found
+
+    version, names, found = asyncio.run(go())
+    assert (version == "2026-07-28") == (mode == "auto")
+    assert {"memory_store", "memory_search", "memory_get"} <= set(names)
+    assert "seven days" in found.content[0].text

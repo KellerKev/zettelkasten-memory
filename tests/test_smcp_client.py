@@ -235,9 +235,12 @@ def test_json_schema_from_smcp_parameters():
     assert s["properties"]["metadata"]["additionalProperties"] is True
 
 
-def test_mcp_bridge_lists_and_forwards(tmp_path):
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_mcp_bridge_lists_and_forwards(tmp_path, mode):
+    """Both MCP eras: 2026-07-28 (what a 2.x client picks by default) and the
+    initialize handshake an older client uses."""
     pytest.importorskip("mcp")
-    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp.client import Client
 
     from zettelkasten_memory.adapters.smcp_client import build_mcp_bridge
 
@@ -248,21 +251,24 @@ def test_mcp_bridge_lists_and_forwards(tmp_path):
             client = SMCPClient(f"ws://127.0.0.1:{port}", "key-a", server_key=_pin(srv))
             await client.connect()
             bridge = build_mcp_bridge(client)
-            async with create_connected_server_and_client_session(bridge) as session:
-                tools = await session.list_tools()
-                await session.call_tool("memory_store", {"content": "bridged memory about kafka"})
-                found = await session.call_tool("memory_search", {"query": "kafka"})
-                bad = await session.call_tool("memory_get", {"zettel_id": "nope"})
+            async with Client(bridge, mode=mode) as mcp:
+                version = mcp.protocol_version
+                tools = await mcp.list_tools()
+                await mcp.call_tool("memory_store", {"content": "bridged memory about kafka"})
+                found = await mcp.call_tool("memory_search", {"query": "kafka"})
+                bad = await mcp.call_tool("memory_get", {"zettel_id": "nope"})
             await client.close()
-            return tools, found, bad
+            return version, tools, found, bad
 
-        tools, found, bad = asyncio.run(go())
-    names = {t.name for t in tools.tools}
-    assert {"memory_store", "memory_search"} <= names
+        version, tools, found, bad = asyncio.run(go())
+    assert (version == "2026-07-28") == (mode == "auto")
+    names = [t.name for t in tools.tools]
+    assert {"memory_store", "memory_search"} <= set(names) and names == sorted(names)
+    assert not any(n.startswith("federated_") for n in names)
     search = next(t for t in tools.tools if t.name == "memory_search")
-    assert search.inputSchema["required"] == ["query"]
+    assert search.input_schema["required"] == ["query"]
     assert "bridged memory" in found.content[0].text
-    assert bad.isError
+    assert bad.is_error and bad.content[0].text  # the node's refusal, as a tool error
 
 
 def test_cli_keygen_pubkey_and_call(tmp_path, monkeypatch, capsys):

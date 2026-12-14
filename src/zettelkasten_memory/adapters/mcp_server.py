@@ -80,8 +80,8 @@ from typing import Any
 from zettelkasten_memory.adapters import _tools
 from zettelkasten_memory.core import ZettelMemory
 
-try:
-    from mcp.server.fastmcp import FastMCP
+try:  # the MCP Python SDK 2.x: MCP 2026-07-28 and the initialize-era versions
+    from mcp.server.mcpserver import MCPServer
 
     _HAS_MCP = True
 except ImportError:
@@ -106,14 +106,16 @@ def create_mcp_server(
     parameter.
     """
     if not _HAS_MCP:
-        raise ImportError("mcp is required. Install with: pixi add mcp")
+        raise ImportError("mcp>=2.2 is required. Install with: pip install 'zettelkasten-memory[mcp]'")
 
     bound_ns = namespace or os.environ.get(_tools.ENV_NAMESPACE) or "default"
     mem = _tools.build_memory(
         persist_path, backend, camouflage=camouflage, reranker=reranker, rerank_depth=rerank_depth
     )
 
-    mcp = FastMCP(name)
+    from zettelkasten_memory import __version__
+
+    mcp = MCPServer(name, version=__version__)
 
     def _session():
         # holds the store's lock for the call, re-reads it if another process

@@ -300,8 +300,7 @@ def test_mcp_tools_and_recorded_by(tmp_path, monkeypatch):
 
     async def call(name, args=None):
         result = await server.call_tool(name, args or {})
-        content = result[0] if isinstance(result, tuple) else result
-        return json.loads(content[0].text)
+        return json.loads(result.content[0].text)
 
     async def run():
         a = await call(

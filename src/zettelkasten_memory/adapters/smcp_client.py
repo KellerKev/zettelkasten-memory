@@ -456,33 +456,36 @@ def build_mcp_bridge(client: SMCPClient, name: str = "zettel-remote"):
     """An MCP server (low-level API) that lists the remote node's tools and
     forwards each call over the SMCP session."""
     import mcp.types as types
-    from mcp.server.lowlevel import Server
+    from mcp.server import Server
 
-    server = Server(name)
+    from zettelkasten_memory import __version__
 
-    @server.list_tools()
-    async def list_tools() -> list[types.Tool]:
+    async def list_tools(ctx, params) -> types.ListToolsResult:
         caps = await client.tools()
-        return [
-            types.Tool(
-                name=tool,
-                description=spec.get("description", ""),
-                inputSchema=json_schema(spec.get("parameters") or {}),
-            )
-            for tool, spec in caps.items()
-            if not tool.startswith("federated_")  # node-to-node plumbing, not an agent's tool
-        ]
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name=tool,
+                    description=spec.get("description", ""),
+                    input_schema=json_schema(spec.get("parameters") or {}),
+                )
+                for tool, spec in sorted(caps.items())  # a stable order, as 2026-07-28 asks
+                if not tool.startswith("federated_")  # node-to-node plumbing, not an agent's tool
+            ]
+        )
 
-    @server.call_tool(validate_input=False)  # the remote node validates
-    async def call_tool(tool: str, arguments: dict[str, Any] | None) -> list[types.TextContent]:
+    async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+        # no input validation here: the remote node validates
         try:
-            result = await client.call_tool(tool, arguments or {})
-        except SMCPError as exc:
-            raise RuntimeError(str(exc)) from exc
+            result = await client.call_tool(params.name, params.arguments or {})
+        except SMCPError as exc:  # a tool error the agent sees, not a protocol error
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(exc))], is_error=True
+            )
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-        return [types.TextContent(type="text", text=text)]
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
 
-    return server
+    return Server(name, version=__version__, on_list_tools=list_tools, on_call_tool=call_tool)
 
 
 async def _serve_mcp(client: SMCPClient) -> None:

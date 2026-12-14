@@ -250,8 +250,7 @@ def test_erase_tool_over_mcp(tmp_path):
 
     async def call(name, args=None):
         result = await server.call_tool(name, args or {})
-        content = result[0] if isinstance(result, tuple) else result
-        return json.loads(content[0].text)
+        return json.loads(result.content[0].text)
 
     async def run():
         await call(
