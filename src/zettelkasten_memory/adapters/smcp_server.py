@@ -74,6 +74,9 @@ All secrets come from environment variables (never CLI flags):
                              1000 unread, 30 days)
     ZETTEL_SMCP_FEDERATION_USERS  user=namespace pairs: where a forwarded memory
                              task of that (verified) user runs
+    ZETTEL_SMCP_FEDERATION_KEY  this node's RSA proof key (PEM path): signs the results it
+                             sends back for forwarded tasks (A2A §9) with PS256; without it,
+                             HS256 with ZETTEL_SMCP_FEDERATION_HMAC_SECRET
     ZETTEL_SMCP_HOST/PORT    bind address (default 127.0.0.1:8765)
     ZETTEL_SMCP_REUSE_PORT   let several server processes listen on one port (Linux,
                              BSD; they share the store, the hub and the nonces)
@@ -162,6 +165,13 @@ def _protocol_major(version: str) -> str:
     return str(version).split(".", 1)[0].strip()
 
 
+def _read_file(path: str) -> str:
+    if not path:
+        return ""
+    with open(os.path.expanduser(path), encoding="utf-8") as fh:
+        return fh.read()
+
+
 def _env(name: str, env: Mapping[str, str], default: str = "") -> str:
     """Read config with prefix precedence: ZETTEL_SMCP_* > SMCP_* > SCP_*."""
     for prefix in ("ZETTEL_SMCP_", "SMCP_", "SCP_"):
@@ -210,6 +220,7 @@ class SMCPServerConfig:
     federation_issuer_pem: str = ""        # RS256 client-token issuer PUBLIC key PEM (verify-only)
     federation_peer_keys: dict[str, str] = field(default_factory=dict)  # node_id -> proof PEM
     federation_strict: bool = False        # require ALL proofs to be PS256
+    federation_private_pem: str = ""       # this node's RSA proof key (PEM): signs §9 results
     # Refuse forwarded requests without a signed delegation chain (SMCP spec §6). Off by
     # default so older peers still interoperate under the client token's own scope.
     federation_require_chain: bool = False
@@ -377,6 +388,7 @@ class SMCPServerConfig:
             federation_issuer_pem=fed_issuer_pem,
             federation_peer_keys=fed_peer_keys,
             federation_strict=_env("FEDERATION_STRICT", env).lower() in ("1", "true", "yes"),
+            federation_private_pem=_read_file(_env("FEDERATION_KEY", env)),
             federation_require_chain=_env("FEDERATION_REQUIRE_CHAIN", env).lower() in ("1", "true", "yes"),
             identity_key=identity_key,
             v4_only=v4_only,
@@ -515,6 +527,9 @@ class ZettelSMCPServer:
             inbox_limit=cfg.hub_inbox_limit,
             max_ttl=cfg.hub_max_ttl,
         )
+        hub.node_id = cfg.node_id
+        if cfg.federation_enabled:
+            hub.result_signer = self._sign_result
         hub.on_deliver = lambda agent: self._wake(f"mail:{agent}")
         hub.on_task_change = lambda task_id: self._wake(f"task:{task_id}")
         if hub.policy.open and several:
@@ -563,6 +578,14 @@ class ZettelSMCPServer:
             if left <= 0:
                 return
             await self._wait_for(wait.key, left)
+
+    def _sign_result(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Sign a §9 result message with this node's proof key (PS256), else the federation's
+        HMAC secret: what peers check this node's forwarding proofs with."""
+        from zettelkasten_memory.adapters.smcp_federation import sign_result
+
+        return sign_result(msg, hmac_secret=self.config.federation_hmac_secret or self._jwt_secret,
+                           private_key_pem=self.config.federation_private_pem or None)
 
     def _new_fed_receiver(self):
         """Build fresh per-connection federation state (ECDH sessions scoped to one
@@ -633,9 +656,10 @@ class ZettelSMCPServer:
             wait = min(max(float(task.get("wait") or 0), 0.0), MAX_WAIT)
         except (TypeError, ValueError):
             raise ValueError("wait must be a number of seconds") from None
+        reply = metadata.get("reply") if kind == "agent" else None
         if kind == "agent":
             path = metadata["delegation"].get("path") or [from_node]
-            out = self.hub.external_delegate(sender, task, path)
+            out = self.hub.external_delegate(sender, task, path, reply=reply)
             task_id, after = out["task_id"], None
         else:
             out = self.hub.external_status(sender, task.get("task_id"))
@@ -647,7 +671,10 @@ class ZettelSMCPServer:
             view = self.hub.external_status(sender, task_id)
             if kind == "agent":
                 view = {"task_id": task_id, **view}
-            return {"status": "success", "processed_by": self.config.node_id, "result": view}
+            done = {"status": "success", "processed_by": self.config.node_id, "result": view}
+            if kind == "agent" and "reply" in out:
+                done["reply"] = out["reply"]
+            return done
 
         def ready() -> bool:
             view = self.hub.external_status(sender, task_id)
@@ -657,7 +684,11 @@ class ZettelSMCPServer:
 
         if wait <= 0 or ready():
             if kind == "agent" and wait <= 0:
-                return {"status": "success", "processed_by": self.config.node_id, "result": out}
+                done = {"status": "success", "processed_by": self.config.node_id,
+                        "result": {k: v for k, v in out.items() if k != "reply"}}
+                if "reply" in out:
+                    done["reply"] = out["reply"]   # §9: results will come for this ticket
+                return done
             return answer()
         return _Wait(f"task:{task_id}", wait, ready, answer)
 
@@ -782,6 +813,16 @@ class ZettelSMCPServer:
             }
             for name, spec in _tools.TOOL_SPECS.items()
         }
+        if self.config.federation_enabled and self.hub is not None:
+            # A2A §9: a sender learns here that results come back for its reply tickets
+            capabilities["federated_result_poll"] = {
+                "name": "federated_result_poll",
+                "description": "Results of a task forwarded here with a reply ticket (SMCP A2A "
+                               "§9), for the node that forwarded it",
+                "parameters": {"from_node": {"type": "string", "required": True},
+                               "encrypted_request": {"type": "object", "required": True}},
+                "auth_required": True,
+            }
         if self.hub is not None:
             from zettelkasten_memory.adapters.smcp_hub import GRANTABLE, HUB_TOOL_SPECS
 
@@ -854,6 +895,8 @@ class ZettelSMCPServer:
         # handled before normal tool dispatch when federation is enabled. The
         # session token still gates access; the forwarding proof + client token
         # provide the cross-node authorization.
+        if tool_name == "federated_result_poll":
+            return self._result_poll(message, dict(payload.get("parameters") or {}), fed)
         if tool_name in ("federated_key_exchange", "federated_forward"):
             if not self.config.federation_enabled or fed is None:
                 return self._error(message["id"], "federation not enabled on this node")
@@ -956,6 +999,33 @@ class ZettelSMCPServer:
             "tool_response",
             {"tool_name": tool_name, "result": result, "status": "success"},
         )
+
+    def _result_poll(self, message: dict[str, Any], params: dict[str, Any], fed) -> Any:
+        """``federated_result_poll`` (A2A §9): the signed results of a task a peer forwarded
+        here with a reply ticket, for that peer only; waits up to ``wait`` for a new one."""
+        from zettelkasten_memory.adapters.smcp_hub import HubError
+
+        if not self.config.federation_enabled or fed is None or self.hub is None:
+            return self._error(message["id"], "federation results are not served on this node")
+        try:
+            from_node, ticket, after, wait = fed.open_poll(params)
+            got = self.hub.result_poll(ticket, after, from_node)
+        except (ValueError, HubError) as exc:
+            return self._error(message["id"], f"federation error: {exc}")
+
+        def reply(current: dict[str, Any] | None = None) -> dict[str, Any]:
+            try:
+                now = current or self.hub.result_poll(ticket, after, from_node)
+                sealed = fed.seal(from_node, {"results": now["results"], "more": False})
+            except (ValueError, HubError, KeyError) as exc:
+                return self._error(message["id"], f"federation error: {exc}")
+            return self._reply("tool_response", {"tool_name": "federated_result_poll",
+                                                 "result": sealed, "status": "success"})
+
+        if got["results"] or got["final"] or wait <= 0:
+            return reply(got)
+        return _Wait(f"task:{got['task_id']}", wait,
+                     lambda: self.hub.has_results(ticket, after), reply)
 
     def _is_document(self, namespace: str) -> bool:
         """Whether `namespace` is a document namespace (matches a configured prefix)."""

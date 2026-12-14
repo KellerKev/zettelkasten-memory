@@ -698,7 +698,8 @@ set, else one derived from the server's identity key, else a random one kept in
 | `ZETTEL_SMCP_TOKEN_TTL` | JWT lifetime (s) | `3600` |
 | `ZETTEL_SMCP_MAX_SKEW` | accepted message age (s), `0` = off | `300` |
 | `ZETTEL_SMCP_FEDERATION` | enable A2A federation receiver (`1`/`true`) | off |
-| `ZETTEL_SMCP_FEDERATION_HMAC_SECRET` | shared-secret proof-verification key | `jwt_secret` |
+| `ZETTEL_SMCP_FEDERATION_HMAC_SECRET` | the federation's shared secret for HS256 proofs and results (keep it apart from the session-token key, A2A §5) | `jwt_secret` |
+| `ZETTEL_SMCP_FEDERATION_KEY` | this node's RSA proof key (PEM path): signs the §9 results it sends back, PS256 | — |
 | `ZETTEL_SMCP_FEDERATION_ISSUER_KEY` | RS256 client-token issuer PUBLIC key (PEM path) | — |
 | `ZETTEL_SMCP_FEDERATION_PEER_KEYS` | `node_id=pem_path` pairs (per-node PS256 proof keys) | — |
 | `ZETTEL_SMCP_FEDERATION_STRICT` | require ALL forwarding proofs to be PS256 | off |
@@ -737,11 +738,17 @@ and any named `tool`), and then runs it, inside that scope:
 | `{"type": "agent", "to": "researcher", "task": "...", "input": {...}}` | a task for one of the [hub's](#agent-hub) agents, from `node:<sender>/<user>`; with `"wait": 20` the answer waits until the task is finished (at most 25 s) |
 | `{"type": "agent_status", "task_id": "..."}` | how that task is going (only for the node and user who sent it); with `"wait"`, until it changes after `"after"` (an `updated_at` already seen) |
 
-A2A has no way back to the sender, so `wait` is how a sender hears of a change
-without asking over and over. A protocol-level way back, reply tickets and signed
-result messages, is proposed in
-[proposals/smcp-a2a-result-delivery.md](proposals/smcp-a2a-result-delivery.md). Tested against the rixi agent's federation sender
-(SMCP 4.0 and 3, PS256 proofs, delegation chains). Several server processes
+**Results back to the sender (SMCP A2A §9).** An `agent` task forwarded with a
+reply ticket reports every change (accepted, running, done, failed, …) as a
+result message signed by this node and bound to that ticket and task. The sender
+fetches the results with `federated_result_poll`, which waits up to 25 s for a
+new one, over the connection it opened itself, so this works through firewalls.
+Results are kept with the hub's (encrypted) state across restarts. Only the node
+the ticket names may fetch them, and a result carries no authority. This node
+signs results with `ZETTEL_SMCP_FEDERATION_KEY` (PS256), or else with
+`ZETTEL_SMCP_FEDERATION_HMAC_SECRET`. `"wait"` on `agent` and `agent_status` stays
+for senders without §9. Tested against the smcp reference sender (results) and
+the rixi agent's sender (SMCP 4.0 and 3, PS256 proofs, delegation chains). Several server processes
 sharing one store also share the record of used forwarding proofs, so a proof
 cannot be replayed to another replica.
 

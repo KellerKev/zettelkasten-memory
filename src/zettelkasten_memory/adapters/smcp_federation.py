@@ -673,6 +673,174 @@ class SharedNonces:
             return True
 
 
+# ───────────────────────── results back to the sender (A2A spec §9) ─────────
+# A forwarded request may carry a reply ticket (bound to the proof by reply_tip); the worker
+# answers with numbered result messages signed by its proof key, which the sender fetches with
+# federated_result_poll. A result carries no authority and runs nothing.
+REPLY_TYPE = "smcp-reply"
+RESULT_TYPE = "smcp-result"
+RESULT_VERSION = 1
+MAX_REPLY_LIFETIME = 30 * 86400.0
+RESULT_CLOCK_SKEW = 60.0
+MAX_RESULT_WAIT = 25.0
+MAX_RESULTS_KEPT = 100
+MAX_RESULT_BYTES = 65536
+RESULT_STATUSES = frozenset({"accepted", "running", "done", "failed", "rejected", "cancelled",
+                             "expired"})
+FINAL_STATUSES = frozenset({"done", "failed", "rejected", "cancelled", "expired"})
+
+
+def reply_tip(reply: dict) -> str:
+    """SHA-256 of a reply ticket's canonical JSON: what the forwarding proof carries."""
+    return hashlib.sha256(_canonical_json(reply).encode()).hexdigest()
+
+
+def new_reply(to_node: str, *, accept_until: Optional[float] = None, modes=("pull",),
+              ticket: Optional[str] = None) -> dict:
+    now = time.time()
+    accept_until = float(accept_until if accept_until is not None else now + 86400.0)
+    if accept_until <= now or accept_until - now > MAX_REPLY_LIFETIME:
+        raise ValueError("accept_until must be in the future and at most 30 days ahead")
+    modes = sorted(set(modes) | {"pull"})
+    if set(modes) - {"pull", "push"}:
+        raise ValueError("modes are pull and push")
+    return {"typ": REPLY_TYPE, "v": RESULT_VERSION, "ticket": ticket or secrets.token_hex(32),
+            "to": to_node, "accept_until": accept_until, "modes": modes}
+
+
+def check_reply(reply, from_node: str, now: Optional[float] = None) -> dict:
+    """What a worker checks of a reply ticket (its reply_tip already matched). ValueError."""
+    now = time.time() if now is None else now
+    if not isinstance(reply, dict) or reply.get("typ") != REPLY_TYPE or reply.get("v") != RESULT_VERSION:
+        raise ValueError("reply has an unknown type or version")
+    if set(reply) - {"typ", "v", "ticket", "to", "accept_until", "modes"}:
+        raise ValueError("reply has unknown fields")
+    ticket = reply.get("ticket")
+    if not isinstance(ticket, str) or len(ticket) != 64 or any(c not in "0123456789abcdef" for c in ticket):
+        raise ValueError("reply ticket must be 32 bytes of lowercase hex")
+    if reply.get("to") != from_node:
+        raise ValueError("reply is addressed to another node than the sender")
+    until = reply.get("accept_until")
+    if not isinstance(until, (int, float)) or until <= now or \
+            until - now > MAX_REPLY_LIFETIME + RESULT_CLOCK_SKEW:
+        raise ValueError("reply accept_until is past or too far ahead")
+    modes = reply.get("modes")
+    if not isinstance(modes, list) or "pull" not in modes or set(modes) - {"pull", "push"}:
+        raise ValueError("reply modes must include pull, and only pull and push")
+    return reply
+
+
+def result_message(ticket: str, task_hash: str, from_node: str, to_node: str, seq: int,
+                   status: str, *, result=None, note: Optional[str] = None,
+                   final: Optional[bool] = None, issued_at: Optional[float] = None) -> dict:
+    """An unsigned result message (§9.2)."""
+    if status not in RESULT_STATUSES:
+        raise ValueError(f"status is one of {sorted(RESULT_STATUSES)}")
+    msg = {"typ": RESULT_TYPE, "v": RESULT_VERSION, "ticket": ticket, "task_hash": task_hash,
+           "from": from_node, "to": to_node, "seq": int(seq), "status": status,
+           "final": bool(status in FINAL_STATUSES if final is None else final),
+           "result": result, "note": note,
+           "issued_at": float(time.time() if issued_at is None else issued_at)}
+    if len(_canonical_json(msg)) > MAX_RESULT_BYTES:
+        raise ValueError(f"a result message is at most {MAX_RESULT_BYTES} bytes")
+    return msg
+
+
+def sign_result(msg: dict, *, hmac_secret: Optional[str] = None, private_key_pem=None) -> dict:
+    signature, sig_alg = _sign(_canonical_json(msg), hmac_secret, private_key_pem)
+    return {"result": msg, "signature": signature, "sig_alg": sig_alg}
+
+
+class ResultInbox:
+    """Sender side of §9: tickets this node issued, and the results it accepted (§9.3)."""
+
+    def __init__(self, node_id: str, validator: "ProofValidator") -> None:
+        self.node_id = node_id
+        self.validator = validator
+        self.tickets: dict[str, dict] = {}
+
+    def issue(self, worker: str, task_hash: str, reply: dict) -> None:
+        self.tickets[reply["ticket"]] = {"worker": worker, "task_hash": task_hash,
+                                         "accept_until": float(reply["accept_until"]),
+                                         "last": 0, "final": False, "results": []}
+
+    def after(self, ticket: str) -> int:
+        record = self.tickets.get(ticket)
+        return record["last"] if record else 0
+
+    def accept(self, signed_results: list, from_node: Optional[str] = None,
+               now: Optional[float] = None) -> list:
+        now = time.time() if now is None else now
+        accepted = []
+        for signed in signed_results:
+            msg = self.check(signed, from_node, now)
+            if msg is None:
+                continue
+            record = self.tickets[msg["ticket"]]
+            record["last"], record["final"] = msg["seq"], bool(msg["final"])
+            record["results"].append(msg)
+            accepted.append(msg)
+        return accepted
+
+    def check(self, signed, from_node: Optional[str], now: float):
+        if not isinstance(signed, dict) or not isinstance(signed.get("result"), dict):
+            raise ValueError("a result is {result, signature, sig_alg}")
+        msg = signed["result"]
+        if msg.get("typ") != RESULT_TYPE or msg.get("v") != RESULT_VERSION:
+            raise ValueError("result has an unknown type or version")
+        record = self.tickets.get(msg.get("ticket"))
+        if record is None:
+            raise ValueError("result for a ticket this node did not issue (or has forgotten)")
+        if msg.get("to") != self.node_id:
+            raise ValueError("result is addressed to another node")
+        if msg.get("from") != record["worker"] or (from_node is not None and from_node != record["worker"]):
+            raise ValueError("result is not from the node the task was forwarded to")
+        if msg.get("task_hash") != record["task_hash"]:
+            raise ValueError("result is for another task")
+        issued = msg.get("issued_at")
+        if not isinstance(issued, (int, float)) or issued > record["accept_until"]:
+            raise ValueError("result issued after the ticket's accept_until")
+        if issued > now + RESULT_CLOCK_SKEW:
+            raise ValueError("result is issued in the future")
+        self.validator.check_signature(_canonical_json(msg), signed.get("signature"),
+                                       signed.get("sig_alg", "HS256"), msg["from"], what="result")
+        seq = msg.get("seq")
+        if not isinstance(seq, int) or seq < 1:
+            raise ValueError("result seq must be a positive integer")
+        if seq <= record["last"]:
+            return None
+        if record["final"]:
+            raise ValueError("result after the final one")
+        if seq != record["last"] + 1:
+            raise ValueError(f"result {seq} where {record['last'] + 1} belongs (ask again from there)")
+        return msg
+
+
+def open_session_payload(key: bytes, enc: dict, session_id: str) -> dict:
+    """Decrypt an ``{encrypted_data, nonce, tag, session_id}`` object of a §7 session."""
+    if enc.get("session_id", session_id) != session_id:
+        raise ValueError("session_id mismatch")
+    nonce = bytes.fromhex(enc.get("nonce", ""))
+    if len(nonce) != 12:
+        raise ValueError("nonce must be 12 bytes")
+    return json.loads(decrypt_session(key, nonce, bytes.fromhex(enc.get("encrypted_data", "")),
+                                      bytes.fromhex(enc.get("tag", "")), session_id))
+
+
+async def poll_results(invoke, node_id: str, target_node: str, ticket: str, *, after: int = 0,
+                       wait: float = 0.0) -> list:
+    """Sender side of ``federated_result_poll`` over ``invoke(tool_name, **params)``: a fresh
+    key exchange, then the encrypted poll. Returns the signed results, unchecked: hand them
+    to :meth:`ResultInbox.accept`."""
+    ephemeral, my_pub_hex = initiator_ecdh_start()
+    ke = await invoke("federated_key_exchange", peer_node=node_id, peer_pub_hex=my_pub_hex)
+    key = initiator_ecdh_finish(ephemeral, ke["peer_pub_hex"], node_id, target_node)
+    sid = session_id_for(node_id, target_node)
+    enc = encrypt_request(key, sid, {"ticket": ticket, "after": int(after), "wait": float(wait)})
+    answer = await invoke("federated_result_poll", from_node=node_id, encrypted_request=enc)
+    return list(open_session_payload(key, answer, sid).get("results") or [])
+
+
 # ───────────────────────── receiver (server side) ──────────────────────────
 class FederationReceiver:
     """Receiver-side federation state for one SMCP connection: holds the ECDH
@@ -713,6 +881,31 @@ class FederationReceiver:
         my_pub_hex, key = perform_ecdh_exchange(peer_pub_hex, self.node_id, peer_node)
         self.sessions[peer_node] = key
         return {"peer_pub_hex": my_pub_hex}
+
+    def open_poll(self, params: dict) -> tuple:
+        """A ``federated_result_poll`` request: (from_node, ticket, after, wait)."""
+        from_node = params.get("from_node")
+        enc = params.get("encrypted_request")
+        if not from_node or not isinstance(enc, dict):
+            raise ValueError("federated_result_poll requires from_node and encrypted_request")
+        key = self.sessions.get(from_node)
+        if key is None:
+            raise ValueError("no ECDH session for sender (federated_key_exchange required first)")
+        req = open_session_payload(key, enc, session_id_for(self.node_id, from_node))
+        ticket = req.get("ticket")
+        if not isinstance(ticket, str):
+            raise ValueError("ticket is required")
+        try:
+            after = max(0, int(req.get("after") or 0))
+            wait = min(max(float(req.get("wait") or 0), 0.0), MAX_RESULT_WAIT)
+        except (TypeError, ValueError):
+            raise ValueError("after and wait are numbers") from None
+        return from_node, ticket, after, wait
+
+    def seal(self, from_node: str, payload: dict) -> dict:
+        """Encrypt an answer under the session with ``from_node``."""
+        return encrypt_request(self.sessions[from_node], session_id_for(self.node_id, from_node),
+                               payload)
 
     def forward(self, params: dict, now: Optional[float] = None) -> dict:
         from_node = params.get("from_node")
@@ -766,6 +959,16 @@ class FederationReceiver:
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
         metadata.pop("delegation", None)          # only ever what this node verified
         metadata.pop("delegation_context", None)
+        metadata.pop("reply", None)
+        # §9: a reply ticket, bound to the proof like the chain
+        reply = request.get("reply")
+        if reply is not None:
+            if not proof.get("reply_tip") or reply_tip(reply) != proof["reply_tip"]:
+                raise ValueError("reply ticket does not match the proof's reply_tip")
+            check_reply(reply, from_node, now)
+            metadata["reply"] = {**reply, "task_hash": proof["task_hash"]}
+        elif proof.get("reply_tip"):
+            raise ValueError("proof names a reply_tip but no reply ticket was sent")
         metadata["from_node"] = from_node          # the verified sender, not the sender's word
         if context is not None:
             metadata["delegation"] = context.summary()
@@ -826,7 +1029,8 @@ class FederationReceiver:
 # ───────────────────────── sender (client side) ────────────────────────────
 def build_signed_proof(client_jwt: str, task: dict, target_node: str, forwarder_node: str, *,
                        hmac_secret: Optional[str] = None, private_key_pem=None,
-                       now: Optional[float] = None, chain_tip: str = "") -> dict:
+                       now: Optional[float] = None, chain_tip: str = "",
+                       reply_tip: str = "") -> dict:
     """Build + sign a forwarding proof bound to ``target_node`` (and to the tip of the delegation
     chain sent with it, when there is one). Uses PS256 when a private key is given (unforgeable
     per-node), else the shared-secret HMAC."""
@@ -844,6 +1048,8 @@ def build_signed_proof(client_jwt: str, task: dict, target_node: str, forwarder_
     if chain_tip:
         # Only when a chain travels with the request, so chain-less proofs keep their form.
         proof["chain_tip"] = chain_tip
+    if reply_tip:
+        proof["reply_tip"] = reply_tip  # likewise, only with a reply ticket (§9)
     canonical = canonical_proof(proof)
     if private_key_pem is not None:
         return {"proof": proof, "signature": sign_ps256_proof(private_key_pem, canonical), "sig_alg": "PS256"}
@@ -856,7 +1062,8 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
                           task: dict, client_jwt: Optional[str] = None, *,
                           hmac_secret: Optional[str] = None, private_key_pem=None,
                           context: Optional[DelegationContext] = None,
-                          scope: Optional[dict] = None, ttl: Optional[float] = None) -> Any:
+                          scope: Optional[dict] = None, ttl: Optional[float] = None,
+                          reply: Optional[dict] = None) -> Any:
     """Sender side of A2A federation over an ``invoke(tool_name, **params)``
     transport (e.g. :meth:`SMCPClient.invoke_tool`). Runs the ECDH key exchange,
     signs a delegation link and a forwarding proof, GCM-encrypts the request, and
@@ -890,7 +1097,8 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
 
     signed = build_signed_proof(client_jwt, task, target_node, node_id,
                                 hmac_secret=hmac_secret, private_key_pem=private_key_pem,
-                                chain_tip=link_hash(chain[-1]) if chain else "")
+                                chain_tip=link_hash(chain[-1]) if chain else "",
+                                reply_tip=reply_tip(reply) if reply else "")
     payload = {
         "task": task,
         "auth_proof": signed,
@@ -903,5 +1111,7 @@ async def forward_request(invoke: Callable[..., Awaitable[Any]], node_id: str, t
     }
     if chain:
         payload["delegation_chain"] = chain
+    if reply:
+        payload["reply"] = reply  # §9: results come back for this ticket
     enc = encrypt_request(key, session_id_for(node_id, target_node), payload)
     return await invoke("federated_forward", from_node=node_id, encrypted_request=enc)

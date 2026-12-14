@@ -470,6 +470,7 @@ def build_mcp_bridge(client: SMCPClient, name: str = "zettel-remote"):
                 inputSchema=json_schema(spec.get("parameters") or {}),
             )
             for tool, spec in caps.items()
+            if not tool.startswith("federated_")  # node-to-node plumbing, not an agent's tool
         ]
 
     @server.call_tool(validate_input=False)  # the remote node validates

@@ -88,7 +88,17 @@ DAY = 86_400.0
 PRESENCE_STALE = 120.0  # a server process silent this long has stopped: its presence is gone
 COMPACT_RECORDS = 2_000  # journal records (or bytes, below) before it is folded into a snapshot
 COMPACT_BYTES = 8 << 20
-_KINDS = ("profiles", "messages", "tasks", "contacts", "last_seen", "homes", "presence", "procs")
+_KINDS = (
+    "profiles",
+    "messages",
+    "tasks",
+    "contacts",
+    "last_seen",
+    "homes",
+    "presence",
+    "procs",
+    "replies",
+)
 
 
 class HubError(ValueError):
@@ -622,6 +632,11 @@ class AgentHub:
         # "agent\nprocess" -> open connections; process -> its last heartbeat
         self.presence: dict[str, int] = {}
         self.procs: dict[str, float] = {}
+        # §9 reply tickets of forwarded tasks: ticket -> the signed results made for it
+        self.replies: dict[str, dict] = {}
+        # signs a result message (set by the server when it can: its federation key)
+        self.result_signer: Callable[[dict], dict] | None = None
+        self.node_id = ""
         self.proc = secrets.token_hex(6)
         self._dirty: dict[str, set] = {k: set() for k in _KINDS}
         self._seen_dirty: set[str] = set()
@@ -986,6 +1001,14 @@ class AgentHub:
             for key in [k for k, until in self.contacts.items() if until <= now]:
                 del self.contacts[key]
                 self._mark("contacts", key)
+                changed += 1
+            for ticket in [
+                t
+                for t, r in self.replies.items()
+                if r["accept_until"] <= now or (r["final"] and r["acked"] >= r["seq"])
+            ]:
+                del self.replies[ticket]
+                self._mark("replies", ticket)
                 changed += 1
             for proc in [
                 p
@@ -1408,6 +1431,7 @@ class AgentHub:
             task["note"] = note
         task["history"].append({"status": status, "at": now, "by": by})
         self._mark("tasks", task["id"])
+        self._post_result(task)
         self.audit.record(
             "task_" + status if status in ("expired", "cancelled") else "task_update",
             agent=by,
@@ -1454,6 +1478,7 @@ class AgentHub:
                 "task_update", agent=agent, task_id=task["id"], status=status, to=task["from"]
             )
             self._notify(task, "task_update", task["from"], agent)
+            self._post_result(task)
         self._mark("tasks", task["id"])
         return self._view_task(task)
 
@@ -1561,11 +1586,19 @@ class AgentHub:
 
     # -- federation -------------------------------------------------------------
 
-    def external_delegate(self, sender: str, task: dict, path: list[str]) -> dict:
+    def external_delegate(
+        self, sender: str, task: dict, path: list[str], reply: dict | None = None
+    ) -> dict:
         """A task forwarded by a federated node (verified by the server) for a local
-        agent. ``sender`` is ``node:<node>/<user>``; no memory is granted."""
+        agent. ``sender`` is ``node:<node>/<user>``; no memory is granted. ``reply``: a
+        checked §9 reply ticket (with the proof's ``task_hash``): every change of the task
+        then becomes a signed result for the node that sent it."""
         with self._txn():
             self.expire()
+            if reply is not None and (
+                self.result_signer is None or reply["ticket"] in self.replies
+            ):
+                reply = None  # cannot sign results, or a ticket used twice: none promised
             to = _agent_name(task.get("to"))
             what = _str(task, "task", required=True, limit=10_000)
             if not self._known(to):
@@ -1598,6 +1631,19 @@ class AgentHub:
                 "history": [{"status": "pending", "at": now, "by": sender}],
             }
             record["root"] = record["id"]
+            if reply is not None:
+                record["reply"] = {"ticket": reply["ticket"]}
+                self.replies[reply["ticket"]] = {
+                    "task_id": record["id"],
+                    "to": reply["to"],
+                    "task_hash": reply["task_hash"],
+                    "accept_until": float(reply["accept_until"]),
+                    "seq": 0,
+                    "acked": 0,
+                    "final": False,
+                    "out": [],
+                }
+                self._mark("replies", reply["ticket"])
             self._deliver(
                 sender,
                 to,
@@ -1612,7 +1658,80 @@ class AgentHub:
             self.audit.record(
                 "delegate", agent=sender, to=to, task_id=record["id"], path=list(path), bytes=size
             )
-            return {"task_id": record["id"], "status": "pending", "expires_at": expires_at}
+            out = {"task_id": record["id"], "status": "pending", "expires_at": expires_at}
+            if reply is not None:
+                out["reply"] = {"ticket": reply["ticket"], "accepted": True}
+            return out
+
+    def _post_result(self, task: dict) -> None:
+        """A signed §9 result for the task's change, when it came with a reply ticket."""
+        from zettelkasten_memory.adapters.smcp_federation import (
+            MAX_RESULTS_KEPT,
+            RESULT_STATUSES,
+            result_message,
+        )
+
+        ticket = (task.get("reply") or {}).get("ticket")
+        record = self.replies.get(ticket) if ticket else None
+        if record is None or record["final"] or self.result_signer is None:
+            return
+        if task["status"] not in RESULT_STATUSES:
+            return
+        fields = dict(result=task["result"], note=task["note"])
+        try:
+            msg = result_message(
+                ticket,
+                record["task_hash"],
+                self.node_id,
+                record["to"],
+                record["seq"] + 1,
+                task["status"],
+                issued_at=self.clock(),
+                **fields,
+            )
+        except ValueError:  # too large: say so instead of the payload
+            msg = result_message(
+                ticket,
+                record["task_hash"],
+                self.node_id,
+                record["to"],
+                record["seq"] + 1,
+                task["status"],
+                note="the result is larger than a result message may be",
+                issued_at=self.clock(),
+            )
+        signed = self.result_signer(msg)
+        record["seq"], record["final"] = msg["seq"], msg["final"]
+        record["out"].append(signed)
+        if len(record["out"]) > MAX_RESULTS_KEPT:
+            record["out"] = record["out"][-MAX_RESULTS_KEPT:]
+        self._mark("replies", ticket)
+
+    def result_poll(self, ticket: str, after: int, poller: str) -> dict:
+        """The §9 results of ``ticket`` after ``after`` (acknowledging 1..after), for the node
+        the ticket is addressed to only."""
+        with self._txn():
+            record = self.replies.get(ticket)
+            if record is None or record["to"] != poller:
+                raise HubError("no such reply ticket for this node")
+            if after > record["acked"]:
+                record["acked"] = min(int(after), record["seq"])
+                record["out"] = [r for r in record["out"] if r["result"]["seq"] > record["acked"]]
+                self._mark("replies", ticket)
+            out = {
+                "results": [r for r in record["out"] if r["result"]["seq"] > after],
+                "task_id": record["task_id"],
+                "final": record["final"],
+            }
+            if record["final"] and record["acked"] >= record["seq"]:
+                del self.replies[ticket]  # the final result is acknowledged: done with
+                self._mark("replies", ticket)
+            return out
+
+    def has_results(self, ticket: str, after: int) -> bool:
+        with self._txn():
+            record = self.replies.get(ticket)
+            return record is None or record["final"] or record["seq"] > after
 
     def external_status(self, sender: str, task_id: Any) -> dict:
         with self._txn():

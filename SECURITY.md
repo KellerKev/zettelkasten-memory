@@ -197,6 +197,10 @@ message-freshness window, and per-connection replay rejection.
   the delegation chain's narrowed scope, in the namespace mapped to the
   token's user, and never delete. The receiver no longer passes the sender's
   own `delegation` metadata to the dispatch hook; only what it verified.
+- **Results sent back** (SMCP A2A §9) are signed by this node, bound to one
+  reply ticket and one task, and numbered. A reply ticket is bound to the
+  forwarding proof, so a relay cannot swap it, and only the node it names may
+  fetch the results. A result carries no client token and grants nothing.
 
 The stdio MCP server has *no authentication by design* — its trust boundary
 is the local process/user running it (the standard MCP model). Do not expose

@@ -1,7 +1,8 @@
 # Proposal: results that find their way back (SMCP A2A §9)
 
-Status: draft for the SMCP A2A spec (`smcp/docs/SMCP_A2A_SPEC.md`), to become §9
-once agreed. Implementers: smcp reference, rixi agent, malgra, zettel.
+Status: **adopted** as §9 of the SMCP A2A spec (`smcp/docs/SMCP_A2A_SPEC.md`,
+smcp 5bff5d9), which is normative; this is the design note behind it. Implemented
+in the smcp reference and in zettel (worker side, 0.16.0). rixi and malgra follow.
 
 ## 1. Problem
 

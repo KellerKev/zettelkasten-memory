@@ -316,12 +316,13 @@ gets its answers in order, so there a waiting inbox waits in line.
 ([guide](guide.md#a2a-federation-receiver)) can forward a task to one of the
 hub's agents (`{"type": "agent", "to": "researcher", "task": "..."}`) and ask
 how it is going (`{"type": "agent_status", "task_id": ...}`). The sender
-appears as `node:<node id>/<user>`, which policy rules can name. The A2A
-protocol has no way to send an update back to the sender, since forwarding to
-the origin would be a loop in the delegation chain. So the sender waits instead
-of polling: `"wait": 20` on an `agent` task holds the answer until the task is
-finished (or 25 seconds at most), and on `agent_status` until the task changes
-after `"after"` (the `updated_at` the sender last saw).
+appears as `node:<node id>/<user>`, which policy rules can name. A sender that
+forwards the task with a reply ticket (SMCP A2A §9) gets every change back as a
+result signed by this node (set `ZETTEL_SMCP_FEDERATION_KEY` to its RSA proof
+key), fetched with `federated_result_poll` over its own connection. A sender
+without §9 can wait instead: `"wait": 20` on an `agent` task holds the answer
+until the task is finished (or 25 seconds at most), and on `agent_status` until
+the task changes after `"after"` (the `updated_at` the sender last saw).
 
 **Several server processes.** Processes started with the same `--persist`
 file share one store, one hub and one set of used federation proofs. Each call
