@@ -10,3 +10,6 @@ build/
 .coverage
 *.egg
 .claude/
+
+# macOS Finder
+.DS_Store
