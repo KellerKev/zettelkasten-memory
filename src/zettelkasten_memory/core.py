@@ -109,6 +109,12 @@ class Zettel:
     source_text: str = ""
     trust: str = ""
     recorded_by: str = ""
+    # Where in code this memory is about: a list of anchors, each a dict such as
+    # {"repo": "kellerkev/zettel", "path": "src/x.py", "symbol": "Foo.bar",
+    # "commit": "<sha>", "blob": "<git blob sha>", "body_hash": "<sha256>"}.
+    # A code index can then tell whether the code changed since (see
+    # zettelkasten_memory.code). Empty for memories not about code.
+    anchors: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         d = {
@@ -130,6 +136,8 @@ class Zettel:
             value = getattr(self, name)
             if value not in (None, ""):
                 d[name] = value
+        if self.anchors:
+            d["anchors"] = [dict(a) for a in self.anchors]
         return d
 
     @classmethod
@@ -155,6 +163,7 @@ class Zettel:
             source_text=data.get("source_text", ""),
             trust=data.get("trust", ""),
             recorded_by=data.get("recorded_by", ""),
+            anchors=[dict(a) for a in data.get("anchors") or []],
         )
 
     @property
@@ -193,6 +202,51 @@ _OPTIONAL_FIELDS = (
 )
 
 TRUST_LEVELS = ("user", "agent", "tool", "external")
+
+# an anchor's keys, each a string (lines is "start-end")
+ANCHOR_KEYS = ("repo", "path", "symbol", "kind", "commit", "blob", "body_hash", "lines")
+MAX_ANCHORS = 32
+
+
+def _scope(namespace: Any) -> str | frozenset[str] | None:
+    """A namespace argument as a scope: one name, a set of names, or None (all)."""
+    if namespace is None or isinstance(namespace, str):
+        return namespace
+    names = frozenset(str(n) for n in namespace)
+    if not names:
+        raise ValueError("an empty list of namespaces matches nothing; pass None for all")
+    return names
+
+
+def _in_scope(name: str, scope: str | frozenset[str] | None) -> bool:
+    if scope is None:
+        return True
+    if isinstance(scope, str):
+        return name == scope
+    return name in scope
+
+
+def _check_anchors(anchors: Any) -> list[dict[str, str]]:
+    """Validated copies of *anchors*: a list of dicts with known string keys,
+    each naming at least a path or a repo."""
+    if not anchors:
+        return []
+    if not isinstance(anchors, (list, tuple)) or len(anchors) > MAX_ANCHORS:
+        raise ValueError(f"anchors must be a list of at most {MAX_ANCHORS} dicts")
+    out = []
+    for a in anchors:
+        if not isinstance(a, dict):
+            raise ValueError("each anchor must be a dict")
+        unknown = set(a) - set(ANCHOR_KEYS)
+        if unknown:
+            raise ValueError(f"unknown anchor key(s): {', '.join(sorted(unknown))}")
+        clean = {k: str(v) for k, v in a.items() if v not in (None, "")}
+        if not (clean.get("path") or clean.get("repo")):
+            raise ValueError("an anchor needs a path or a repo")
+        if any(len(v) > 1024 for v in clean.values()):
+            raise ValueError("anchor values are limited to 1024 characters")
+        out.append(clean)
+    return out
 
 
 @dataclass(frozen=True)
@@ -423,6 +477,7 @@ class ZettelMemory:
         source_text: str = "",
         trust: str = "",
         recorded_by: str = "",
+        anchors: list[dict[str, Any]] | None = None,
     ) -> Zettel:
         """Store a new zettel, auto-link to related zettels, and return it.
 
@@ -447,6 +502,10 @@ class ZettelMemory:
         and *recorded_by* (who wrote it). The servers set *recorded_by* from
         the authenticated caller; see the guide's "Where a memory came from".
 
+        *anchors*: the places in code this memory is about (dicts with the
+        keys in ``ANCHOR_KEYS``, each with a path or a repo), so a code index
+        can later say whether that code changed.
+
         Raises ValueError if *content*, *source_text* or *metadata* exceed the
         configured size limits (``max_content_bytes`` /
         ``max_metadata_bytes``), for an unknown *trust* level, an empty or
@@ -464,6 +523,7 @@ class ZettelMemory:
             raise ValueError(f"trust must be one of {', '.join(TRUST_LEVELS)} (or empty)")
         if valid_from is not None and valid_until is not None and valid_until <= valid_from:
             raise ValueError("valid_until must be after valid_from")
+        anchors = _check_anchors(anchors)
         predecessor: Zettel | None = None
         if supersedes:
             predecessor = self._zettels.get(supersedes)
@@ -512,6 +572,7 @@ class ZettelMemory:
             source_text=source_text or "",
             trust=trust or "",
             recorded_by=recorded_by or "",
+            anchors=anchors,
         )
 
         # Auto-extract additional tags from the indexable text
@@ -560,12 +621,13 @@ class ZettelMemory:
         *,
         limit: int = 10,
         min_score: float = 0.0,
-        namespace: str | None = "default",
+        namespace: str | Iterable[str] | None = "default",
         content_type: str | None = None,
         as_of: float | None = None,
         include_history: bool = False,
         trust: Iterable[str] | None = None,
         record_access: bool = True,
+        where: Callable[[Zettel], bool] | None = None,
     ) -> list[SearchResult]:
         """Search for relevant zettels using the backend with graph boosting.
 
@@ -584,17 +646,22 @@ class ZettelMemory:
         trust levels (e.g. ``{"user", "agent"}`` to leave out external and
         tool content; ``""`` in the set admits memories with no level).
 
-        Results are scoped to *namespace* (``"default"`` unless overridden).
-        Pass ``namespace=None`` to search across all namespaces — intended for
-        adapter-internal use only; servers must always pass a bound namespace.
+        Results are scoped to *namespace* (``"default"`` unless overridden),
+        or to several: a list or set of names searches their union (e.g. a
+        repository's namespace plus ``"global"``). Pass ``namespace=None`` to
+        search across all namespaces — intended for adapter-internal use only;
+        servers must always pass a bound namespace.
 
         *content_type* optionally restricts results to one kind of content
         (e.g. ``"code"`` or ``"image"``); ``None`` returns all types.
+        *where* is a further filter, a function of the memory as stored
+        (tokenized, with a camouflage codec), as in :meth:`delete_where`.
 
         With a camouflage codec, the query is tokenized the same way stored
         content was (so searching for a raw email finds its token) and results
         are detokenized on the way out.
         """
+        namespace = _scope(namespace)
         if not self._zettels:
             return []
 
@@ -609,6 +676,11 @@ class ZettelMemory:
             raw_pairs = self._with_keyword_only(query, raw_pairs)
         now = time.time()
         visible = self._visibility(now, as_of, include_history, trust)
+        if where is not None:
+            base_visible = visible
+
+            def visible(z: Zettel) -> bool:  # noqa: F811 - narrowed on purpose
+                return base_visible(z) and bool(where(z))
 
         if not raw_pairs:
             fallback = self._keyword_search(query, limit, namespace, content_type, visible)
@@ -623,7 +695,7 @@ class ZettelMemory:
             zettel = self._zettels.get(zid)
             if zettel is None:
                 continue
-            if namespace is not None and zettel.namespace != namespace:
+            if not _in_scope(zettel.namespace, namespace):
                 continue
             if content_type is not None and zettel.content_type != content_type:
                 continue
@@ -666,7 +738,7 @@ class ZettelMemory:
         cands: list[Zettel] = []
         for zid, _sim in raw_pairs:
             z = self._zettels.get(zid)
-            if z is None or (namespace is not None and z.namespace != namespace):
+            if z is None or not _in_scope(z.namespace, namespace):
                 continue
             if content_type is not None and z.content_type != content_type:
                 continue
@@ -1047,6 +1119,27 @@ class ZettelMemory:
         ]
 
     @_synchronized
+    def link(self, a: str, b: str, *, namespace: str | None = "default") -> bool:
+        """Link memories *a* and *b* (both ways), as automatic linking does,
+        but by choice: e.g. a decision and the notes it rests on. Both must be
+        in *namespace* (``None``: any namespace, but still the same one, so a
+        link never crosses namespaces). Returns False if either is missing or
+        they are the same memory; True if linked (or already linked)."""
+        za, zb = self._zettels.get(a), self._zettels.get(b)
+        if za is None or zb is None or a == b or za.namespace != zb.namespace:
+            return False
+        if namespace is not None and za.namespace != namespace:
+            return False
+        if b in za.connections and a in zb.connections:
+            return True
+        za.connections.add(b)
+        zb.connections.add(a)
+        self._version += 1
+        if self._journal_path is not None:
+            self._journal_write({"op": "upsert", "zettels": [za.to_dict(), zb.to_dict()]})
+        return True
+
+    @_synchronized
     def supersede(self, zettel_id: str, content: str, **kwargs: Any) -> Zettel:
         """Record that *content* replaces memory *zettel_id* (a fact that
         changed): ``add(content, supersedes=zettel_id, ...)`` in the old
@@ -1140,10 +1233,11 @@ class ZettelMemory:
         *,
         max_tokens: int = 4000,
         limit: int = 10,
-        namespace: str | None = "default",
+        namespace: str | Iterable[str] | None = "default",
         as_of: float | None = None,
         include_history: bool = False,
         trust: Iterable[str] | None = None,
+        where: Callable[[Zettel], bool] | None = None,
     ) -> str:
         """Search and format results as a context string for an LLM prompt.
 
@@ -1164,6 +1258,7 @@ class ZettelMemory:
             as_of=as_of,
             include_history=include_history,
             trust=trust,
+            where=where,
         )
         if not results:
             return ""
@@ -1223,9 +1318,8 @@ class ZettelMemory:
 
     def _graph_nodes_edges(self, namespace: str | None, max_nodes: int):
         """Collect (revealed) nodes and internal edges for the given scope."""
-        zettels = [
-            z for z in self._zettels.values() if namespace is None or z.namespace == namespace
-        ]
+        scope = _scope(namespace)
+        zettels = [z for z in self._zettels.values() if _in_scope(z.namespace, scope)]
         # most-connected first, so a capped view keeps the hubs
         zettels.sort(key=lambda z: len(z.connections), reverse=True)
         zettels = zettels[: max(1, max_nodes)]
@@ -2309,8 +2403,9 @@ class ZettelMemory:
         if visible is None:
             visible = self._visibility(time.time())
 
+        namespace = _scope(namespace)
         for zettel in self._zettels.values():
-            if namespace is not None and zettel.namespace != namespace:
+            if not _in_scope(zettel.namespace, namespace):
                 continue
             if content_type is not None and zettel.content_type != content_type:
                 continue
