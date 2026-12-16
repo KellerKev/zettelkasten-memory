@@ -20,6 +20,8 @@ Long-term memory and code index for this repository (zettel).
 - `remember` decisions, non-obvious facts, the user's preferences (scope='global') and todos;
   pass code=['path', 'path:Symbol'] when a memory is about specific code, so later sessions
   see when that code has changed. If a remembered fact changed, pass replaces=<old id>.
+- The user can name memories ('project x'): store with tags=[...], find with
+  recall(tag='project x') from any repository; `tags` lists the names in use.
 - `checkpoint` where the work stands before you stop or when the context grows long.
 - For code: `repo_map` for an overview, `code_search` / `code_symbol` / `code_refs` /
   `code_outline` to find definitions and uses without reading whole files. References are
@@ -42,14 +44,19 @@ def create_server(ws: Workspace | None = None, name: str = "zettel") -> Any:
 
     # ---------------------------------------------------------------- memory
     @mcp.tool()
-    def recall(query: str, scope: str = "both", kind: str | None = None, limit: int = 8,
-               include_history: bool = False, repo: str | None = None) -> str:
+    def recall(query: str = "", scope: str | None = None, kind: str | None = None,
+               limit: int = 8, include_history: bool = False, repo: str | None = None,
+               tag: str | None = None) -> str:
         """Search memories. scope: both (this repository + global, default), repo, global
         or all. kind: one of note, decision, fact, preference, todo, checkpoint, summary
-        (default: all but summary). Memories about code say whether that code changed."""
+        (default: all but summary). tag: only memories with this name (e.g. 'project x'),
+        from every project unless scope is given; with no query, the newest of them. When
+        the user refers to something by a name they gave it, pass that as tag. Memories
+        about code say whether that code changed."""
         try:
             return format_rows(ws.recall(query, scope=scope, kind=kind, limit=limit,
-                                         include_history=include_history, repo_path=repo))
+                                         include_history=include_history, repo_path=repo,
+                                         tag=tag))
         except ValueError as exc:
             return _err(exc)
 
@@ -61,7 +68,9 @@ def create_server(ws: Workspace | None = None, name: str = "zettel") -> Any:
         """Store a memory. kind: note, decision, fact, preference, todo. scope: repo (this
         repository, default) or global (true everywhere, e.g. the user's preferences).
         code: what it is about, as 'path', 'path:Symbol' or 'Symbol'. replaces: the id of
-        a memory this one updates (it is kept as history). related: ids to link to.
+        a memory this one updates (it is kept as history; its tags carry over unless
+        you pass tags). related: ids to link to. tags: names the user can later ask for
+        ('project x', 'tax-2025'); recall(tag=...) finds them from any project.
         Returns the new id and similar memories it might duplicate."""
         try:
             if kind in ("checkpoint", "summary"):
@@ -96,6 +105,23 @@ def create_server(ws: Workspace | None = None, name: str = "zettel") -> Any:
         """A memory's versions, oldest first (what it replaced and what replaced it)."""
         try:
             return format_rows(ws.history(check_id(id)))
+        except ValueError as exc:
+            return _err(exc)
+
+    @mcp.tool()
+    def tag(id: str, add: list[str] | None = None, remove: list[str] | None = None) -> str:
+        """Give an existing memory names, or take them away (e.g. add=['project x']).
+        Returns the memory's names."""
+        try:
+            return dumps({"id": id, "tags": ws.tag(check_id(id), add or [], remove or [])})
+        except ValueError as exc:
+            return _err(exc)
+
+    @mcp.tool()
+    def tags(scope: str = "all", repo: str | None = None) -> str:
+        """The names memories carry, with how many and in which projects; newest first."""
+        try:
+            return dumps(ws.tags(scope=scope, repo_path=repo))
         except ValueError as exc:
             return _err(exc)
 

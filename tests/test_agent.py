@@ -119,6 +119,55 @@ def test_replace_link_done_forget_history(ws):
     assert ws.forget(b["id"]) and ws.get(b["id"]) is None
 
 
+def test_named_memories_are_found_by_name_from_any_project(ws, repo, tmp_path):
+    a = ws.remember("the venue holds 200 people", kind="fact", tags=["Project X"])
+    b = ws.remember("budget is 40k", kind="fact", tags=["#project_x", "money"])
+    ws.remember("unrelated: the office budget is 5k", kind="fact")
+    elsewhere = tmp_path / "Elsewhere"
+    elsewhere.mkdir()
+    other = Workspace(ws.home, agent="vibe", cwd=elsewhere)  # another project, no git
+    c = other.remember("speaker list is due friday", kind="todo", tags=["project x"])
+
+    # by name, from anywhere: every project, newest first
+    rows = other.recall(tag="project x")
+    assert [r["id"] for r in rows] == [c["id"], b["id"], a["id"]]
+    assert rows[1]["tags"] == ["money", "project-x"]
+    assert "#money #project-x" in format_rows([rows[1]])
+    assert [r["id"] for r in ws.recall(tag="project-x", scope="repo")] == [b["id"], a["id"]]
+    assert [r["id"] for r in ws.recall(tag="project x", kind="todo")] == [c["id"]]
+    # with a query, within the name
+    assert [r["id"] for r in ws.recall("budget", tag="project x")] == [b["id"]]
+    # a query that is a name puts that name's memories first, from any project
+    assert {r["id"] for r in other.recall("Project X")[:3]} == {a["id"], b["id"], c["id"]}
+    assert ws.recall(tag="nothing-called-this") == []
+
+    # names survive an update unless replaced, and can be changed in place
+    b2 = ws.remember("budget is 45k", kind="fact", replaces=b["id"])
+    assert ws.get(b2["id"])["tags"] == ["money", "project-x"]
+    assert ws.tag(a["id"], add=["Venue"], remove=["project x"]) == ["venue"]
+    assert ws.tag(a["id"], add=["venue"]) == ["venue"]  # idempotent
+    assert ws.recall(tag="venue")[0]["id"] == a["id"]
+    assert a["id"] not in {r["id"] for r in ws.recall(tag="project x")}
+    ws.done(c["id"])
+    listed = {t["tag"]: t for t in ws.tags()}
+    assert listed["project-x"]["memories"] == 1 and listed["money"]["scopes"] == ["repo"]
+    assert "venue" in listed and len(listed) == 3
+
+    # tags persist through the journal and a reload
+    again = Workspace(ws.home, agent="x", cwd=repo)
+    assert again.get(a["id"])["tags"] == ["venue"]
+
+    with pytest.raises(ValueError):
+        ws.recall()
+    with pytest.raises(ValueError):
+        ws.tag(a["id"])
+    with pytest.raises(ValueError):
+        ws.tag("0" * 16, add=["x"])
+    with pytest.raises(ValueError):
+        ws.remember("x", tags=["]]] ---"])
+    assert ws.tag(a["id"], add=["a]b \"c"]) == ["ab-c", "venue"]  # header-safe
+
+
 def test_checkpoints_replace_each_other_and_are_capped(ws, monkeypatch):
     monkeypatch.setattr("zettelkasten_memory.agent.workspace.KEEP_CHECKPOINTS", 3)
     ids = [ws.checkpoint(f"step {i} done", next_steps=[f"do {i + 1}"])["id"] for i in range(5)]
@@ -346,7 +395,7 @@ async def test_mcp_server_tools(ws, repo, mode):
         names = {t.name for t in (await client.list_tools()).tools}
         assert names == {"recall", "remember", "forget", "done", "history", "todos", "checkpoint",
                          "briefing", "repo_map", "code_search", "code_symbol", "code_refs",
-                         "code_outline", "code_index"}
+                         "code_outline", "code_index", "tag", "tags"}
 
         async def call(tool, **args):
             res = await client.call_tool(tool, args)
@@ -364,6 +413,10 @@ async def test_mcp_server_tools(ws, repo, mode):
         assert (await call("repo_map")).startswith("owner/proj @ ")
         assert json.loads(await call("checkpoint", summary="all good"))["scope"] == "repo"
         assert "all good" in await call("briefing")
+        assert json.loads(await call("tag", id=made["id"], add=["Project X"]))["tags"] == ["project-x"]
+        assert "login calls refresh_token" in await call("recall", tag="project x")
+        assert json.loads(await call("tags"))[0]["tag"] == "project-x"
+        assert "error" in json.loads(await call("recall"))
 
 
 def test_two_agents_writing_at_once_lose_nothing(home, repo):

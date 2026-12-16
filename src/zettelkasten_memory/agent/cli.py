@@ -5,8 +5,10 @@
     zettel mcp                                      the MCP server (stdio)
     zettel index [PATH] [--tree DIR] [--summaries]  index a repository, or every one under DIR
     zettel brief [PATH]                             the session briefing
-    zettel recall QUERY [--scope both|repo|global|all] [--kind KIND]
-    zettel remember TEXT [--kind KIND] [--scope repo|global] [--code REF ...]
+    zettel recall [QUERY] [--tag NAME] [--scope both|repo|global|all] [--kind KIND]
+    zettel remember TEXT [--kind KIND] [--scope repo|global] [--code REF ...] [--tag NAME ...]
+    zettel tag ID [--add NAME ...] [--remove NAME ...]   name a memory
+    zettel tags                                     the names in use
     zettel forget ID                                delete a memory
     zettel stale [PATH]                             memories whose code changed
     zettel status                                   what is stored and indexed
@@ -52,8 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("path", nargs="?")
 
     s = sub.add_parser("recall", help="search memories")
-    s.add_argument("query")
-    s.add_argument("--scope", default="both", choices=("both", "repo", "global", "all"))
+    s.add_argument("query", nargs="?", default="")
+    s.add_argument("--tag", help="only memories with this name (from every project)")
+    s.add_argument("--scope", choices=("both", "repo", "global", "all"))
     s.add_argument("--kind")
     s.add_argument("--limit", type=int, default=8)
     s.add_argument("--path")
@@ -64,7 +67,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--scope", default="repo", choices=("repo", "global"))
     s.add_argument("--code", nargs="*", default=[])
     s.add_argument("--replaces")
+    s.add_argument("--tag", nargs="*", dest="tags", help="names to find it by later")
     s.add_argument("--path")
+
+    s = sub.add_parser("tag", help="add or remove a memory's names")
+    s.add_argument("id")
+    s.add_argument("--add", nargs="*", default=[])
+    s.add_argument("--remove", nargs="*", default=[])
+
+    s = sub.add_parser("tags", help="the names memories carry")
 
     s = sub.add_parser("forget", help="delete a memory")
     s.add_argument("id")
@@ -138,13 +149,23 @@ def _local(args) -> int:
         return 0
     if args.cmd == "recall":
         rows = _ws(args).recall(args.query, scope=args.scope, kind=args.kind, limit=args.limit,
-                                repo_path=args.path)
+                                repo_path=args.path, tag=args.tag)
         print(format_rows(rows))
         return 0
     if args.cmd == "remember":
         print(dumps(_ws(args, agent="user").remember(
             args.content, kind=args.kind, scope=args.scope, code=args.code,
-            replaces=args.replaces, trust="user", repo_path=args.path)))
+            replaces=args.replaces, tags=args.tags, trust="user", repo_path=args.path)))
+        return 0
+    if args.cmd == "tag":
+        from .workspace import check_id
+
+        print(dumps({"id": args.id, "tags": _ws(args).tag(check_id(args.id), args.add, args.remove)}))
+        return 0
+    if args.cmd == "tags":
+        rows = _ws(args).tags()
+        print("\n".join(f"#{r['tag']}  {r['memories']} in {', '.join(r['scopes'])}  (last {r['last']})"
+                        for r in rows) or "No tags yet.")
         return 0
     if args.cmd == "forget":
         from .workspace import check_id

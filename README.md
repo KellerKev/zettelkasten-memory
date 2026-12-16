@@ -134,10 +134,13 @@ Mostly nothing: work as usual. To steer it, say so in plain words:
 - "what did we decide about the token refresh?"
 - "add a todo to retry failed uploads"
 - "checkpoint where we are"
+- "remember for project x: the venue holds 200 people", and later, from any folder and in
+  either agent, "what do we have on project x?"
 
 Each memory belongs to the repository you are in. Repositories are named from their `origin`
 remote, so every clone of a project shares its memories. Preferences go to `global`, which
-every project sees.
+every project sees. Names you give memories (tags such as "project x") cut across all of
+that: asking by name finds them wherever they were stored.
 
 You can also use it from the shell:
 
@@ -145,6 +148,8 @@ You can also use it from the shell:
 zettel brief                     # what the next session will see
 zettel recall "token refresh"    # --scope repo|global|all, --kind decision|todo|...
 zettel remember "Deploys go through staging" --kind decision --code deploy/run.sh
+zettel recall --tag "project x"  # everything named project x, from every project
+zettel tags                      # the names in use
 zettel stale                     # memories whose code has changed since
 zettel index --tree ~/src        # index every repository under a folder
 zettel status                    # what is stored and indexed

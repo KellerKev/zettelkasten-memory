@@ -1140,6 +1140,30 @@ class ZettelMemory:
         return True
 
     @_synchronized
+    def retag(
+        self,
+        zettel_id: str,
+        *,
+        add: Iterable[str] = (),
+        remove: Iterable[str] = (),
+        namespace: str | None = "default",
+    ) -> set[str] | None:
+        """Add and remove tags on a memory in place (no new version: tags
+        label a memory, they don't change what it says). Returns its tags
+        afterwards, or None if it is not found in *namespace* (``None``: any)."""
+        z = self._zettels.get(zettel_id)
+        if z is None or (namespace is not None and z.namespace != namespace):
+            return None
+        _, _, plus = self._mask_in("", None, {str(t) for t in add})
+        _, _, minus = self._mask_in("", None, {str(t) for t in remove})
+        tags = (z.tags - (minus or set())) | (plus or set())
+        if tags != z.tags:
+            z.tags = tags
+            self._version += 1
+            self._journal_write({"op": "upsert", "zettels": [z.to_dict()]})
+        return {self._camouflage.detokenize(t) for t in z.tags} if self._camouflage else set(z.tags)
+
+    @_synchronized
     def supersede(self, zettel_id: str, content: str, **kwargs: Any) -> Zettel:
         """Record that *content* replaces memory *zettel_id* (a fact that
         changed): ``add(content, supersedes=zettel_id, ...)`` in the old

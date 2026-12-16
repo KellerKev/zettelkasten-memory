@@ -39,8 +39,8 @@ pixi's start-up time. If you move the checkout, run `zettel install` again.
 
 Work as usual: the briefing, recall, checkpoints and the code index are used by the agent
 through its skills. To steer it, say what you want in plain words: "remember that…",
-"remember globally that…", "what did we decide about…", "add a todo…", "checkpoint where we
-are". From the shell, `zettel brief`, `zettel recall`, `zettel remember`, `zettel stale` and
+"remember globally that…", "remember for project x…", "what do we have on project x?",
+"what did we decide about…", "add a todo…", "checkpoint where we are". From the shell, `zettel brief`, `zettel recall`, `zettel remember`, `zettel stale` and
 `zettel status` show and change the same store.
 
 Outside code it works the same way: start the agent in any folder (research, writing,
@@ -60,6 +60,22 @@ per repository plus `global`:
   Their memories are kept apart in the same way, but the code tools need git.
 
 Recall searches the current repository and `global` by default, or `repo`, `global` or `all`.
+
+## Naming memories (tags)
+
+Give memories a name, and any agent in any folder can find them by it later:
+
+- "Remember for project x: the venue holds 200 people", or "tag that as project x". The agent
+  stores it with `tags=["project x"]`, or names an existing memory with the `tag` tool.
+- In Vibe, a week later, somewhere else: "what do we have on project x?". The agent calls
+  `recall(tag="project x")` and gets every current memory with that name, from every project,
+  newest first. Add a query to search within the name (`recall("budget", tag="project x")`).
+  A plain `recall("project x")` also puts that name's memories first.
+- `tags` lists the names in use, with how many memories carry each and where.
+
+Names ignore case, spaces and underscores: "Project X", "project_x" and "#project-x" are the
+same tag, `project-x`. A memory keeps its names when it is updated with `replaces=`, and they
+show in its header (`#project-x`). The store's own keywords are kept apart from your names.
 Several sessions in Claude Code and Vibe can use the store at once: each change holds the
 store's lock and re-reads what other processes wrote, so nothing is lost.
 
@@ -123,7 +139,9 @@ deleted, and plain `recall` leaves them out.
 | tool | does |
 |---|---|
 | `recall(query, scope, kind, limit, include_history)` | search memories; each comes in a marked block with its code status |
+| `recall(tag=...)` | memories with that name, from every project unless `scope` is given |
 | `remember(content, kind, scope, code, replaces, related, tags)` | store a note, decision, fact, preference or todo; returns similar memories it may duplicate |
+| `tag(id, add, remove)`, `tags(scope)` | name an existing memory (or remove a name); the names in use |
 | `forget(id)`, `done(id)`, `history(id)`, `todos()` | delete; close a todo (kept as history); versions; open todos |
 | `checkpoint(summary, next_steps, files)` | where the work stands; replaces the repository's previous checkpoint |
 | `briefing()` | what a session starts with |
@@ -160,8 +178,10 @@ zettel install|uninstall [claude|vibe|all] [--dry-run]
 zettel mcp                                      the MCP server (stdio)
 zettel index [PATH] [--tree DIR] [--summaries]
 zettel brief [PATH]
-zettel recall QUERY [--scope both|repo|global|all] [--kind KIND]
-zettel remember TEXT [--kind KIND] [--scope repo|global] [--code REF ...] [--replaces ID]
+zettel recall [QUERY] [--tag NAME] [--scope both|repo|global|all] [--kind KIND]
+zettel remember TEXT [--kind KIND] [--scope repo|global] [--code REF ...] [--replaces ID] [--tag NAME ...]
+zettel tag ID [--add NAME ...] [--remove NAME ...]
+zettel tags
 zettel forget ID
 zettel stale [PATH]
 zettel status
