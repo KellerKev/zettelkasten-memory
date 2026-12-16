@@ -139,7 +139,7 @@ with mem.transaction("memory.json"):
 
 A transaction holds the store's lock (an OS file lock on `memory.json.lock`),
 re-reads the file if another process changed it, and saves on the way out if
-anything was added or deleted. The MCP and SMCP servers and the LangGraph and
+anything was added or deleted. The MCP and [SMCP](https://github.com/KellerKev/smcp) servers and the LangGraph and
 CrewAI adapters do this for every call, so they can share a store. Saves are
 atomic (a uniquely named temp file, fsynced, then renamed; the file is created
 `0600`).

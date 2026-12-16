@@ -92,7 +92,7 @@ consuming LLM than a plausible-looking fake value.
 
 Server binding: the stdio MCP server is bound to one namespace per process
 (`--namespace` / `ZETTEL_NAMESPACE`) since stdio has no per-connection
-identity. The SMCP server derives the namespace from the authenticated
+identity. The [SMCP](https://github.com/KellerKev/smcp) server derives the namespace from the authenticated
 identity (each API key maps to a namespace; it is embedded in the JWT) and
 ignores client-supplied namespace parameters.
 

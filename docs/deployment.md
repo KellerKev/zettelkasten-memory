@@ -2,7 +2,7 @@
 
 One zettel server can hold the memory of all your agents: on a machine in your
 network, or behind a firewall that accepts no inbound connections, reached
-through a DMZ or jump host. Agents connect over SMCP 4.0 from Python, from the
+through a DMZ or jump host. Agents connect over [SMCP](https://github.com/KellerKev/smcp) 4.0 from Python, from the
 shell, or as an MCP server in Claude Code or any other MCP client.
 
 - [How it fits together](#how-it-fits-together)

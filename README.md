@@ -48,7 +48,7 @@ flowchart LR
 | **Backends** | TF-IDF (no API keys), embeddings, hybrid (the default with a provider), and FAISS for scale, all updated incrementally (one embedding per stored memory); optional reranking (local cross-encoder, Cohere, Jina, Voyage, llama.cpp); optional vector compression (about 7.7x smaller than float32, measured) |
 | **Embedding providers** | Ollama and sentence-transformers locally; OpenAI, Snowflake Cortex, Cohere and Voyage AI as services |
 | **Coding agents** | memory for Claude Code and Mistral Vibe: one encrypted store with a namespace per repository, memories anchored to code that say when that code changed, a tree-sitter code index (symbols, references, a repository map), and hooks for a briefing at session start and checkpoints at compaction and session end; `zettel install` sets it up, see [agents](docs/agents.md) |
-| **Integrations** | an MCP server for Claude Code, a multi-tenant SMCP server that runs federated requests inside their delegation chains, CrewAI and LangGraph adapters |
+| **Integrations** | an MCP server for Claude Code, a multi-tenant [SMCP](https://github.com/KellerKev/smcp) server that runs federated requests inside their delegation chains, CrewAI and LangGraph adapters |
 | **Agents working together** | an agent hub in the SMCP server: who is online, durable mailboxes, delegated tasks with results, memory lent to a task (narrowing down a delegation chain, never a delete), namespaces kept apart unless a policy says otherwise, and a hash-chained audit log that can be copied off the host; several server processes can share one hub; see [deployment](docs/deployment.md#agents-working-together-the-hub) |
 | **Central deployment** | one server for all your agents, also behind a firewall through a DMZ or jump host: Docker Compose with Caddy TLS, systemd, SSH and rixi tunnel recipes; SMCP 4.0 end to end (pinned server key, per-agent keys, no shared secret) with a Python, shell and MCP-bridge client; see [deployment](docs/deployment.md) |
 | **Memory management** | facts that change over time (superseding with history, `as_of` search, validity windows), importance decay and reinforcement, eviction, streaming persistence, consolidation and graph visualisation; erasure of what a person wrote or what mentions them (links and vectors included); several agents and processes sharing one store without losing writes |
@@ -202,7 +202,7 @@ server behind a firewall, and [benchmarks/](benchmarks/) the measurements.
 
 ## Projects that work together
 
-Four open projects, one job each: proof, a safe channel, the agent, memory. Each works on its own.
+Five open projects, one job each: proof, a safe channel, the agent, memory, training. Each works on its own.
 
 ```mermaid
 flowchart LR
@@ -210,15 +210,17 @@ flowchart LR
     W -- "tools over" --> S["SMCP<br/>secure channel"]
     W -- "remembers with" --> Z["Zettelkasten memory<br/>agent memory"]
     Z -- "served over" --> S
+    R["Rixi<br/>AI and ML training"] -- "agents over" --> S
     O -- "spec 08 profiles" --> S
 ```
 
 | Project | What it does | How it fits |
 |---|---|---|
 | [OAA](https://github.com/KellerKev/OAA) | Open specifications, test vectors and an offline verifier: evidence of what agents and gateways did | The formats the others implement; its spec 08 profiles SMCP |
-| [SMCP](https://github.com/KellerKev/smcp) | Authenticated, encrypted tool calls between agents, tools and other agents | The channel Wolfgang and Zettelkasten memory speak |
+| [SMCP](https://github.com/KellerKev/smcp) | Authenticated, encrypted tool calls between agents, tools and other agents | The channel Wolfgang, Zettelkasten memory and Rixi speak |
 | [Wolfgang](https://github.com/KellerKev/wolfgang) | A security- and privacy-first agent harness | OAA's reference agent; remembers with Zettelkasten memory |
 | **Zettelkasten memory** (this repository) | Private, linked long-term memory for agents | Wolfgang's graph memory; one memory server for many agents over SMCP |
+| [Rixi](https://github.com/KellerKev/rixi) | An open platform for AI and ML training | Its agents work together over SMCP 4.0 |
 
 ## Contact and license
 
