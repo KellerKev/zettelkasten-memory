@@ -64,12 +64,21 @@ def test_remember_and_recall_by_scope(ws, repo, tmp_path):
     assert d["scope"] == "repo" and d["code"] == ["src/auth.py:refresh_token"]
     g = ws.remember("the user prefers short commit messages", kind="preference", scope="global")
     assert g["scope"] == "global"
-    other = Workspace(ws.home, agent="x", cwd=tmp_path)  # not a repository
-    o = other.remember("a note made outside any repository")
-    assert o["scope"] == "global" and o["warnings"]
+    plain = tmp_path / "Notes"
+    plain.mkdir()
+    other = Workspace(ws.home, agent="x", cwd=plain)  # a directory that is not a repository
+    o = other.remember("a note about my notes folder", code=["x.py"])
+    assert o["scope"] == "repo" and "git repository" in o["warnings"][0]
+    assert other.recall("notes folder", scope="repo")[0]["id"] == o["id"]
+    assert ws.recall("notes folder", scope="repo") == []  # kept apart from the repository
+    assert other.briefing().startswith("# zettel memory: local/notes (")
+    nowhere = Workspace(ws.home, agent="x", cwd=tmp_path / "missing")
+    n = nowhere.remember("made from nowhere")
+    assert n["scope"] == "global" and n["warnings"]
 
     both = ws.recall("tokens refresh hour commit messages")
     assert {r["scope"] for r in both} == {"repo", "global"}
+    assert not any("made from nowhere" in r["content"] for r in both if r["scope"] == "repo")
     assert {r["scope"] for r in ws.recall("tokens refresh", scope="repo")} == {"repo"}
     assert all(r["scope"] == "global" for r in ws.recall("commit messages", scope="global"))
     row = next(r for r in both if r["id"] == d["id"])

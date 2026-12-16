@@ -11,6 +11,7 @@
     zettel stale [PATH]                             memories whose code changed
     zettel status                                   what is stored and indexed
     zettel import-stash [--dry-run] [--map SLUG=PATH ...]
+    zettel import-claude-memory [PATH] [--dry-run]   fold in Claude Code's memory files
     zettel hook <claude|vibe> <event>               (run by the agents)
 """
 
@@ -77,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--psql")
     s.add_argument("--map", nargs="*", default=[], metavar="SLUG=PATH")
+
+    s = sub.add_parser("import-claude-memory", help="fold Claude Code's memory files into zettel")
+    s.add_argument("path", nargs="?", help="only the project at PATH (default: every project)")
+    s.add_argument("--dry-run", action="store_true")
 
     s = sub.add_parser("hook", help="run an agent hook (reads its JSON on stdin)")
     s.add_argument("agent", choices=("claude", "vibe"))
@@ -148,7 +153,7 @@ def _local(args) -> int:
         return 0
     if args.cmd == "stale":
         ws = _ws(args)
-        repo = ws.repo(args.path)
+        repo = ws.project(args.path)
         nss = ws.namespaces("both", repo)
         with ws.session() as mem:
             zs = [z for z in mem._zettels.values()
@@ -180,6 +185,13 @@ def _local(args) -> int:
         mapping = dict(m.split("=", 1) for m in args.map)
         report = import_stash(_ws(args, agent="stash-import"), psql=args.psql, mapping=mapping,
                               dry_run=args.dry_run)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "import-claude-memory":
+        from .claude_memory import import_claude_memory
+
+        only = Path(args.path).expanduser() if args.path else None
+        report = import_claude_memory(_ws(args, agent="claude-code"), only=only, dry_run=args.dry_run)
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     raise ValueError(f"unknown command {args.cmd}")

@@ -218,7 +218,20 @@ def _start(agent: str, payload: dict[str, Any], home: Path) -> str:
             # a large repository's first index can take a while: do it in the
             # background and brief without the map this once
             _spawn(["index", str(repo.root)], home)
+    if agent == "claude":
+        _sync_claude_memory(ws, payload)
     return ws.briefing(repo_map=not first_time)
+
+
+def _sync_claude_memory(ws: Workspace, payload: dict[str, Any]) -> None:
+    """Bring in what Claude Code's own memory holds for this project, so it
+    and zettel do not drift apart."""
+    from .claude_memory import import_claude_memory
+
+    try:
+        import_claude_memory(ws, only=Path(payload.get("cwd") or os.getcwd()))
+    except Exception:  # noqa: BLE001 - the briefing matters more
+        logger.exception("syncing Claude Code's memory failed")
 
 
 def _checkpoint_from_session(agent: str, event: str, payload: dict[str, Any], home: Path) -> None:

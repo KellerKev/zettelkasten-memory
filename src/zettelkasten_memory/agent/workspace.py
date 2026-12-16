@@ -68,8 +68,13 @@ class Config:
 
 @dataclass(frozen=True)
 class Repo:
+    """A project memories are scoped to: a git repository (name owner/repo
+    from its remote), or a plain directory (name local/<directory>; no code
+    index)."""
+
     root: Path
-    name: str  # owner/repo
+    name: str  # owner/repo, or local/<dir>
+    git: bool = True
 
     @property
     def namespace(self) -> str:
@@ -151,6 +156,20 @@ class Workspace:
             return None
         return Repo(root, repo_identity(root))
 
+    def project(self, path: str | Path | None = None) -> Repo | None:
+        """The git repository containing *path* (default: the working
+        directory) or, outside one, that directory itself; None if it does
+        not exist."""
+        repo = self.repo(path)
+        if repo is not None:
+            return repo
+        p = (Path(path).expanduser() if path else self.cwd).resolve()
+        if p.is_file():
+            p = p.parent
+        if not p.is_dir() or not p.name:
+            return None
+        return Repo(p, "local/" + p.name.lower(), git=False)
+
     def namespaces(self, scope: str, repo: Repo | None) -> list[str] | None:
         if scope not in SCOPES:
             raise ValueError(f"scope must be one of {', '.join(SCOPES)}")
@@ -158,7 +177,7 @@ class Workspace:
             return None
         if scope == "global" or repo is None:
             if scope == "repo":
-                raise ValueError("not inside a git repository; use scope='global'")
+                raise ValueError("no project here; use scope='global'")
             return [GLOBAL]
         return [repo.namespace] if scope == "repo" else [repo.namespace, GLOBAL]
 
@@ -194,7 +213,7 @@ class Workspace:
         out = []
         for a in z.anchors:
             try:
-                st = self.code.anchor_status(a, repo.root if repo else None)
+                st = self.code.anchor_status(a, repo.root if repo and repo.git else None)
             except Exception as exc:  # noqa: BLE001 - a broken index must not break recall
                 st = {"status": "unknown", "detail": str(exc)}
             where = a.get("path", a.get("repo", "")) + (f":{a['symbol']}" if a.get("symbol") else "")
@@ -222,21 +241,21 @@ class Workspace:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
         if scope not in ("repo", "global"):
             raise ValueError("scope must be 'repo' or 'global'")
-        repo = self.repo(repo_path)
+        repo = self.project(repo_path)
         warnings: list[str] = []
         if scope == "repo" and repo is None:
-            warnings.append("not inside a git repository: stored as global")
+            warnings.append("no project here: stored as global")
             scope = "global"
         ns = repo.namespace if scope == "repo" else GLOBAL
         anchors: list[dict] = []
         if code:
-            if repo is None:
-                warnings.append("code references need a repository; ignored")
+            if repo is None or not repo.git:
+                warnings.append("code references need a git repository; ignored")
             else:
                 anchors, more = self.resolve_anchors(code, repo)
                 warnings += more
         meta = {"kind": kind, **(metadata or {})}
-        if repo is not None and scope == "repo":
+        if repo is not None and repo.git and scope == "repo":
             branch = _git(repo.root, "branch", "--show-current")
             if branch:
                 meta["branch"] = branch
@@ -295,7 +314,7 @@ class Workspace:
         include_history: bool = False,
         repo_path: str | None = None,
     ) -> list[dict[str, Any]]:
-        repo = self.repo(repo_path)
+        repo = self.project(repo_path)
         nss = self.namespaces(scope, repo)
         kinds = {kind} if kind else set(KINDS) - {"summary"}
         if kind and kind not in KINDS:
@@ -333,7 +352,7 @@ class Workspace:
         return row
 
     def get(self, zid: str) -> dict[str, Any] | None:
-        repo = self.repo()
+        repo = self.project()
         with self.session() as mem:
             z = mem.get(zid, namespace=None)
         return None if z is None else self._row(z, repo)
@@ -348,8 +367,36 @@ class Workspace:
         with self.session() as mem:
             return mem.expire(zid, namespace=None)
 
+    def move(self, zid: str, project: str | Path | None = None, *, scope: str = "repo",
+             metadata: dict[str, Any] | None = None) -> str:
+        """Move a memory to another project's namespace (or to global with
+        scope='global'), keeping its provenance: memories never cross
+        namespaces by superseding, so this stores a copy there and deletes the
+        original. *metadata* updates the copy's (e.g. a different kind).
+        Returns the new id."""
+        target = self.project(project) if scope == "repo" else None
+        if scope == "repo" and target is None:
+            raise ValueError(f"no project at {project}")
+        ns = target.namespace if target else GLOBAL
+        with self.session() as mem:
+            z = mem.get(zid, namespace=None)
+            if z is None:
+                raise ValueError(f"no memory {zid!r}")
+            if z.namespace == ns:
+                return z.id
+            meta = {**(z.metadata or {}), **(metadata or {})}
+            new = mem.add(
+                z.content, namespace=ns, metadata=meta,
+                tags=(set(z.tags) - {(z.metadata or {}).get("kind", "")}) | {meta.get("kind", "note")},
+                importance=z.importance, content_type=z.content_type, valid_from=z.valid_from,
+                valid_until=z.valid_until, source=z.source, source_text=z.source_text,
+                trust=z.trust, recorded_by=z.recorded_by, anchors=z.anchors,
+            )
+            mem.delete(zid, namespace=None)
+        return new.id
+
     def history(self, zid: str) -> list[dict[str, Any]]:
-        repo = self.repo()
+        repo = self.project()
         with self.session() as mem:
             chain = mem.history(zid, namespace=None)
         return [self._row(z, repo) for z in chain]
@@ -368,7 +415,7 @@ class Workspace:
         )
 
     def todos(self, repo_path: str | None = None) -> list[dict[str, Any]]:
-        repo = self.repo(repo_path)
+        repo = self.project(repo_path)
         with self.session() as mem:
             items = self._current(mem, self.namespaces("both", repo), "todo")
         return [self._row(z, repo) for z in items]
@@ -387,14 +434,14 @@ class Workspace:
         """Where the work stands, for the next session: replaces this
         repository's previous checkpoint (kept as its history; only the last
         ``KEEP_CHECKPOINTS`` are kept at all)."""
-        repo = self.repo(repo_path)
+        repo = self.project(repo_path)
         ns = repo.namespace if repo else GLOBAL
         text = summary.strip()
         steps = [s.strip() for s in next_steps or [] if str(s).strip()]
         if steps:
             text += "\n\nNext:\n" + "\n".join(f"- {s}" for s in steps)
         meta: dict[str, Any] = {"kind": "checkpoint"}
-        if repo is not None:
+        if repo is not None and repo.git:
             meta.update(branch=_git(repo.root, "branch", "--show-current"),
                          head=_git(repo.root, "rev-parse", "--short", "HEAD"))
         if session_id:
@@ -427,10 +474,12 @@ class Workspace:
         """What a new session should know first: the last checkpoint, open
         todos, recent decisions (flagged when their code changed), global
         preferences, and the repository at a glance."""
-        repo = self.repo(repo_path)
+        repo = self.project(repo_path)
         nss = self.namespaces("both", repo)
         parts: list[str] = []
-        if repo is not None:
+        if repo is not None and not repo.git:
+            parts.append(f"# zettel memory: {repo.name} ({repo.root}, not a git repository)")
+        elif repo is not None:
             branch = _git(repo.root, "branch", "--show-current") or "detached"
             head = _git(repo.root, "rev-parse", "--short", "HEAD") or "no commits"
             dirty = len([ln for ln in _git(repo.root, "status", "--porcelain").splitlines() if ln])
@@ -439,7 +488,7 @@ class Workspace:
                 + (f", {dirty} uncommitted" if dirty else "") + ")"
             )
         else:
-            parts.append("# zettel memory (not in a git repository: global memories only)")
+            parts.append("# zettel memory (no project directory: global memories only)")
         with self.session() as mem:
             ck = self._current(mem, [repo.namespace] if repo else [GLOBAL], "checkpoint")
             todos = self._current(mem, nss, "todo")
@@ -479,7 +528,7 @@ class Workspace:
             parts.append("## Preferences")
             parts += [item(z, 200) for z in prefs[:10]]
         text = "\n".join(parts)
-        if repo is not None and repo_map:
+        if repo is not None and repo.git and repo_map:
             room = budget_chars - len(text) - 200
             if room > 400:
                 try:

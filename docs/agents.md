@@ -45,6 +45,8 @@ per repository plus `global`:
   of the same project therefore share their memories.
 - **`global`:** what holds everywhere, such as the user's preferences and facts about the
   machine or the infrastructure.
+- **Directories that aren't git repositories** are projects too, named `local/<directory>`.
+  Their memories are kept apart in the same way, but the code tools need git.
 
 Recall searches the current repository and `global` by default, or `repo`, `global` or `all`.
 Several sessions in Claude Code and Vibe can use the store at once: each change holds the
@@ -153,6 +155,7 @@ zettel forget ID
 zettel stale [PATH]
 zettel status
 zettel import-stash [--dry-run] [--map SLUG=PATH ...]
+zettel import-claude-memory [PATH] [--dry-run]  fold in Claude Code's own memory files
 zettel hook claude|vibe EVENT                   (run by the agents)
 ```
 
@@ -176,3 +179,28 @@ of memory:
 - **Provenance:** each imported memory records its stash row in `source`, so running the import
   again imports only what is new.
 - **Afterwards:** remove stash from Claude Code with `claude mcp remove stash -s user`.
+
+## Claude Code's own memory
+
+Claude Code also keeps per-project memory files in `~/.claude/projects/<project>/memory/`.
+`zettel import-claude-memory` folds them into zettel, mapping each file's `type` like this:
+
+| type | becomes |
+|---|---|
+| `user` | a global fact |
+| `feedback` | a global preference |
+| `project` | a fact in that project's namespace |
+| `reference` | a note in that project's namespace |
+
+- **Projects that no longer exist:** their memories keep a `local/<name>` namespace.
+- **Lost index lines:** a line in `MEMORY.md` whose file is gone is imported as a note.
+- **Links:** `[[name]]` links between memories become zettel links.
+
+The Claude Code SessionStart hook runs the import for the project the session starts in, so
+what Claude remembers keeps flowing into zettel:
+
+- a file that changed replaces its memory, and the old version stays as history;
+- a file Claude deleted is deleted, every version of it;
+- a memory you merged into another one (`done`) or moved to another project
+  (`Workspace.move`) stays that way until its file changes.
+
