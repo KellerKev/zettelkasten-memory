@@ -200,6 +200,26 @@ configuration and development. [agents.md](docs/agents.md) covers zettel as the 
 code index of Claude Code and Mistral Vibe, [deployment.md](docs/deployment.md) running a central
 server behind a firewall, and [benchmarks/](benchmarks/) the measurements.
 
+## Projects that work together
+
+Four open projects, one job each: proof, a safe channel, the agent, memory. Each works on its own.
+
+```mermaid
+flowchart LR
+    W["Wolfgang<br/>agent"] -- implements --> O["OAA<br/>proof formats"]
+    W -- "tools over" --> S["SMCP<br/>secure channel"]
+    W -- "remembers with" --> Z["Zettelkasten memory<br/>agent memory"]
+    Z -- "served over" --> S
+    O -- "spec 08 profiles" --> S
+```
+
+| Project | What it does | How it fits |
+|---|---|---|
+| [OAA](https://github.com/KellerKev/OAA) | Open specifications, test vectors and an offline verifier: evidence of what agents and gateways did | The formats the others implement; its spec 08 profiles SMCP |
+| [SMCP](https://github.com/KellerKev/smcp) | Authenticated, encrypted tool calls between agents, tools and other agents | The channel Wolfgang and Zettelkasten memory speak |
+| [Wolfgang](https://github.com/KellerKev/wolfgang) | A security- and privacy-first agent harness | OAA's reference agent; remembers with Zettelkasten memory |
+| **Zettelkasten memory** (this repository) | Private, linked long-term memory for agents | Wolfgang's graph memory; one memory server for many agents over SMCP |
+
 ## Contact and license
 
 [MIT](LICENSE) © [Kevin Keller](https://kevinkeller.org). Contact: [kevinkeller.org/contact](https://kevinkeller.org/contact/).
