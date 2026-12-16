@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS refs(
 CREATE INDEX IF NOT EXISTS refs_file ON refs(file);
 CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-  name, terms, signature, doc, path, tokenize='unicode61');
+  name, terms, signature, doc, path, tokenize='porter unicode61');
 """
 
 
@@ -441,6 +441,7 @@ class CodeIndex:
                 s for s in syms.get(f["id"], [])
                 if s["top_level"] and s["kind"] != "section"
                 and (not s["name"].startswith("_") or used.get(s["name"], 0) > 1)
+                and (s["kind"] != "constant" or used.get(s["name"], 0) > 1)
             ]
             own.sort(key=lambda s: (-used.get(s["name"], 0), s["start"]))
             members: dict[str, list[str]] = {}

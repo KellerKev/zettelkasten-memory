@@ -73,6 +73,9 @@ dev = [
     "faiss-cpu>=1.7.0",
 ]
 
+[project.scripts]
+zettel = "zettelkasten_memory.agent.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/KellerKev/zettelkasten-memory"
 Repository = "https://github.com/KellerKev/zettelkasten-memory"
@@ -84,3 +87,6 @@ where = ["src"]
 [tool.black]
 line-length = 100
 target-version = ['py310']
+
+[tool.setuptools.package-data]
+"zettelkasten_memory.agent" = ["skills/*/SKILL.md"]
