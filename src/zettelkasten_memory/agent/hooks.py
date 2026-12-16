@@ -118,7 +118,8 @@ def git_activity(root: Path, start: dict[str, Any]) -> dict[str, Any]:
         out["commits"] = [ln for ln in log.splitlines() if ln]
     status = _git(root, "status", "--porcelain")
     out["status"] = [ln for ln in status.splitlines() if ln][:30]
-    out["changed_since_start"] = status != start.get("status", None)
+    # unknown without a record of the start (a session begun before zettel was installed)
+    out["changed_since_start"] = "status" in start and status != start["status"]
     return out
 
 
@@ -156,7 +157,7 @@ def session_summary(agent: str, event: str, payload: dict[str, Any], root: Path 
         lines.append("Files edited: " + ", ".join(edited[:30]))
     if act.get("status"):
         lines.append("Uncommitted: " + ", ".join(s.strip() for s in act["status"]))
-    return "\n".join(lines)
+    return "\n".join(lines) if len(lines) > 1 else None
 
 
 # ---------------------------------------------------------------------- handlers

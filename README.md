@@ -47,6 +47,7 @@ flowchart LR
 | **Security** | AES-256-GCM encryption at rest, deterministic personal-data tokenization (AES-SIV), storage-level namespace isolation, provenance on every memory (source, original text, trust level, authenticated writer) in context and as a filter |
 | **Backends** | TF-IDF (no API keys), embeddings, hybrid (the default with a provider), and FAISS for scale, all updated incrementally (one embedding per stored memory); optional reranking (local cross-encoder, Cohere, Jina, Voyage, llama.cpp); optional vector compression (about 7.7x smaller than float32, measured) |
 | **Embedding providers** | Ollama and sentence-transformers locally; OpenAI, Snowflake Cortex, Cohere and Voyage AI as services |
+| **Coding agents** | memory for Claude Code and Mistral Vibe: one encrypted store with a namespace per repository, memories anchored to code that say when that code changed, a tree-sitter code index (symbols, references, a repository map), and hooks for a briefing at session start and checkpoints at compaction and session end; `zettel install` sets it up, see [agents](docs/agents.md) |
 | **Integrations** | an MCP server for Claude Code, a multi-tenant SMCP server that runs federated requests inside their delegation chains, CrewAI and LangGraph adapters |
 | **Agents working together** | an agent hub in the SMCP server: who is online, durable mailboxes, delegated tasks with results, memory lent to a task (narrowing down a delegation chain, never a delete), namespaces kept apart unless a policy says otherwise, and a hash-chained audit log that can be copied off the host; several server processes can share one hub; see [deployment](docs/deployment.md#agents-working-together-the-hub) |
 | **Central deployment** | one server for all your agents, also behind a firewall through a DMZ or jump host: Docker Compose with Caddy TLS, systemd, SSH and rixi tunnel recipes; SMCP 4.0 end to end (pinned server key, per-agent keys, no shared secret) with a Python, shell and MCP-bridge client; see [deployment](docs/deployment.md) |
@@ -77,7 +78,8 @@ Encryption, tokenization and the SMCP server are installed with the `secure` ext
 
 The [complete guide](docs/guide.md) covers installation options, backends, embedding providers,
 vector compression, the security features, the MCP and SMCP servers, the framework adapters,
-configuration and development. [deployment.md](docs/deployment.md) covers running a central
+configuration and development. [agents.md](docs/agents.md) covers zettel as the memory and
+code index of Claude Code and Mistral Vibe, [deployment.md](docs/deployment.md) running a central
 server behind a firewall, and [benchmarks/](benchmarks/) the measurements.
 
 ## Contact and license

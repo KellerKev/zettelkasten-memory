@@ -378,3 +378,10 @@ def test_two_agents_writing_at_once_lose_nothing(home, repo):
     with ws.session() as mem:
         by = sorted(z.recorded_by for z in mem._zettels.values())
     assert by == ["claude-code"] * 15 + ["mistral-vibe"] * 15
+
+
+def test_a_session_begun_before_install_does_not_checkpoint_a_clean_tree(home, repo):
+    # no SessionStart record, no transcript, no changes: nothing to record
+    hooks.handle("claude", "SessionEnd", {"session_id": "old", "cwd": str(repo), "reason": "other"},
+                 home=home, detach=False)
+    assert not Workspace(home, cwd=repo).recall("session", kind="checkpoint")

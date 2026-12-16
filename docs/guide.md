@@ -10,7 +10,7 @@ The complete reference. A short introduction is in the [README](../README.md).
 - [Embedding Providers](#embedding-providers)
 - [Vector Compression](#vector-compression)
 - [Security](#security)
-- [Claude Code / MCP Server](#claude-code--mcp-server)
+- [Claude Code / MCP Server](#claude-code--mcp-server) — and [zettel for coding agents](agents.md) (memory per repository, a code index, hooks)
 - [SMCP Server (secure, multi-tenant)](#smcp-server-secure-multi-tenant) — and [running a central server](deployment.md)
 - [CrewAI Adapter](#crewai-adapter)
 - [LangGraph Adapter](#langgraph-adapter)

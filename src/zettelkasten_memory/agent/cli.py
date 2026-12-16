@@ -7,6 +7,7 @@
     zettel brief [PATH]                             the session briefing
     zettel recall QUERY [--scope both|repo|global|all] [--kind KIND]
     zettel remember TEXT [--kind KIND] [--scope repo|global] [--code REF ...]
+    zettel forget ID                                delete a memory
     zettel stale [PATH]                             memories whose code changed
     zettel status                                   what is stored and indexed
     zettel import-stash [--dry-run] [--map SLUG=PATH ...]
@@ -63,6 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--code", nargs="*", default=[])
     s.add_argument("--replaces")
     s.add_argument("--path")
+
+    s = sub.add_parser("forget", help="delete a memory")
+    s.add_argument("id")
 
     s = sub.add_parser("stale", help="memories about code that has changed since")
     s.add_argument("path", nargs="?")
@@ -136,6 +140,11 @@ def _local(args) -> int:
         print(dumps(_ws(args, agent="user").remember(
             args.content, kind=args.kind, scope=args.scope, code=args.code,
             replaces=args.replaces, trust="user", repo_path=args.path)))
+        return 0
+    if args.cmd == "forget":
+        from .workspace import check_id
+
+        print(dumps({"deleted": _ws(args).forget(check_id(args.id))}))
         return 0
     if args.cmd == "stale":
         ws = _ws(args)
