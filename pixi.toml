@@ -37,6 +37,21 @@ cryptography = ">=42.0.0"
 websockets = ">=13.0"
 pyjwt = ">=2.8.0"
 
+[feature.code.dependencies]
+# the code indexer (zettelkasten_memory.code): tree-sitter and one grammar per
+# language, all from conda-forge, so nothing is downloaded at run time
+python = ">=3.11"
+tree_sitter = ">=0.25"
+tree-sitter-python = "*"
+tree-sitter-javascript = "*"
+tree-sitter-typescript = "*"
+tree-sitter-rust = "*"
+tree-sitter-go = "*"
+tree-sitter-java = "*"
+tree-sitter-c = "*"
+tree-sitter-cpp = "*"
+tree-sitter-bash = "*"
+
 [feature.dev.dependencies]
 pytest = ">=7.0.0"
 pytest-asyncio = ">=0.21.0"
@@ -49,7 +64,9 @@ mcp = { features = ["mcp"], solve-group = "default" }
 secure = { features = ["secure"], solve-group = "default" }
 integrations = { features = ["langgraph"], solve-group = "default" }
 crewai = { features = ["crewai"], solve-group = "crewai" }
-dev = { features = ["dev", "secure", "mcp"], solve-group = "default" }
+dev = { features = ["dev", "secure", "mcp", "code"], solve-group = "default" }
+# what Claude Code and Vibe run: the zettel MCP server, hooks and code index
+agent = { features = ["mcp", "secure", "code"], solve-group = "default" }
 
 [tasks]
 test = "pytest -v tests/"

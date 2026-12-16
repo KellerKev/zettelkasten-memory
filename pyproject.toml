@@ -46,6 +46,23 @@ crypto = ["cryptography>=42.0.0"]
 camouflage = ["cryptography>=42.0.0"]
 smcp = ["websockets>=13.0", "cryptography>=42.0.0", "PyJWT>=2.8.0"]
 secure = ["cryptography>=42.0.0", "websockets>=13.0", "PyJWT>=2.8.0"]
+# the code index (zettelkasten_memory.code); tree-sitter 0.25+ needs Python 3.11
+code = [
+    "tree-sitter>=0.25; python_version>='3.11'",
+    "tree-sitter-python; python_version>='3.11'",
+    "tree-sitter-javascript; python_version>='3.11'",
+    "tree-sitter-typescript; python_version>='3.11'",
+    "tree-sitter-rust; python_version>='3.11'",
+    "tree-sitter-go; python_version>='3.11'",
+    "tree-sitter-java; python_version>='3.11'",
+    "tree-sitter-c; python_version>='3.11'",
+    "tree-sitter-cpp; python_version>='3.11'",
+    "tree-sitter-bash; python_version>='3.11'",
+]
+# what a coding agent runs: the zettel MCP server, its hooks and the code index
+agent = [
+    "zettelkasten-memory[mcp,secure,code]",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
