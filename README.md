@@ -74,6 +74,119 @@ Encryption, tokenization and the SMCP server are installed with the `secure` ext
 `pip install zettelkasten-memory[secure]`. To run one memory server for all your agents, see
 [Running a central memory server](docs/deployment.md): `cd deploy && docker compose up -d`.
 
+## Which way to use it
+
+| You want | Use |
+|---|---|
+| Claude Code or Mistral Vibe to remember across sessions and understand your code | `zettel install`, see [Coding with Claude Code and Vibe](#coding-with-claude-code-and-vibe) |
+| The same memory for non-coding work in those agents | the same install, see [Other tasks](#other-tasks) |
+| Memory in Claude Desktop or any other MCP client | the `zettel mcp` server, or the general MCP server ([guide](docs/guide.md#claude-code--mcp-server)) |
+| Memory inside your own agent | the Python library, or the CrewAI and LangGraph adapters ([guide](docs/guide.md)) |
+| One memory server for many agents, users or machines | the SMCP server with its agent hub ([deployment](docs/deployment.md)) |
+
+## Coding with Claude Code and Vibe
+
+Set it up once:
+
+```bash
+git clone https://github.com/KellerKev/zettelkasten-memory && cd zettelkasten-memory
+pixi install -e agent
+.pixi/envs/agent/bin/zettel install --dry-run   # shows every change first
+.pixi/envs/agent/bin/zettel install             # or: install claude | install vibe
+```
+
+This sets up both agents:
+
+- **MCP server:** registers `zettel` with Claude Code (all projects) and with Vibe.
+- **Hooks:** a briefing when a session starts. In Claude Code, also a checkpoint before and
+  after it compacts the conversation and when the session ends. In Vibe, also a checkpoint when
+  the session ends.
+- **Skills:** two skills that tell the agent when to use the tools.
+- **`~/.zettel`:** created with an encryption key. If Ollama is running with
+  `nomic-embed-text`, recall uses it for meaning as well as keywords.
+
+Every file it changes is backed up first, and `zettel uninstall` removes exactly what it added.
+Start a new session afterwards.
+
+**What happens in a session**
+
+- **Briefing:** the session opens with the last checkpoint, open todos, recent decisions,
+  your preferences and a map of the code ranked by how much it is used. A decision about code
+  that has changed since is flagged.
+- **Recall and remember:** the agent recalls what earlier sessions decided before it starts, and
+  stores decisions, facts, preferences and todos as it goes. A memory can name the code it is
+  about (`code=["src/auth.py:refresh_token"]`). When that code changes, recall marks the memory
+  CHANGED, MOVED or GONE, so the agent checks before relying on it.
+- **Code tools:** instead of reading whole files, the agent can ask the code index: `repo_map`,
+  `code_symbol`, `code_refs`, `code_outline`, `code_search`. The index covers Python,
+  JavaScript, TypeScript, Rust, Go, Java, C, C++, Bash and Markdown, and stays current with
+  uncommitted edits.
+- **Checkpoints:** before compaction and at the end of a session a checkpoint records the
+  commits, the edited files, the uncommitted changes and the last requests. In Claude Code it
+  also keeps the compaction summary. The next session starts from it.
+
+**What you do**
+
+Mostly nothing: work as usual. To steer it, say so in plain words:
+
+- "remember that we chose SQLite for the index because…"
+- "remember globally that I want short commit messages"
+- "what did we decide about the token refresh?"
+- "add a todo to retry failed uploads"
+- "checkpoint where we are"
+
+Each memory belongs to the repository you are in. Repositories are named from their `origin`
+remote, so every clone of a project shares its memories. Preferences go to `global`, which
+every project sees.
+
+You can also use it from the shell:
+
+```bash
+zettel brief                     # what the next session will see
+zettel recall "token refresh"    # --scope repo|global|all, --kind decision|todo|...
+zettel remember "Deploys go through staging" --kind decision --code deploy/run.sh
+zettel stale                     # memories whose code has changed since
+zettel index --tree ~/src        # index every repository under a folder
+zettel status                    # what is stored and indexed
+```
+
+**Bringing in what you have:**
+
+- `zettel import-claude-memory` folds Claude Code's own memory files in, and each session start
+  keeps them in sync.
+- `zettel import-stash` imports a [stash](https://github.com/alash3al/stash) server.
+
+The details are in [docs/agents.md](docs/agents.md).
+
+## Other tasks
+
+The same setup works outside code. A folder that isn't a git repository is a project too
+(`local/<folder>`). Start Claude Code or Vibe in a folder for research, writing, finances or
+operations, and its memories, todos and checkpoints stay with that folder, while your global
+preferences follow you everywhere. Recall works the same way: ask "what do we know about…",
+"remember that…", "what's still open here?".
+
+For memory without the coding layer, there are three other ways in:
+
+- **Claude Desktop or another MCP client:** add `zettel` as a stdio server. In Claude Desktop
+  that is `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+  ```json
+  {"mcpServers": {"zettel": {"command": "/path/to/zettelkasten-memory/.pixi/envs/agent/bin/zettel",
+                             "args": ["mcp"], "env": {"ZETTEL_AGENT": "claude-desktop"}}}}
+  ```
+
+  The folder the client starts it in (often your home folder) is its project, next to your
+  global memories; set `"cwd"` to give it another. The general memory server
+  (`python -m zettelkasten_memory.adapters.mcp_server`) is the other option: twelve
+  `memory_*` tools, one namespace per server, and any embedding provider
+  ([guide](docs/guide.md#claude-code--mcp-server)).
+- **Your own agents:** use `ZettelMemory` directly (above), or the CrewAI and LangGraph
+  adapters.
+- **Many agents or machines:** run the SMCP server centrally. It gives each agent its own key
+  and namespace, a hub where agents message and hand work to each other, and an audit log
+  ([deployment](docs/deployment.md)).
+
 ## Documentation
 
 The [complete guide](docs/guide.md) covers installation options, backends, embedding providers,

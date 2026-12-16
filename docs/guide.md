@@ -593,22 +593,23 @@ pixi run -e mcp python -m zettelkasten_memory.adapters.mcp_server \
     --persist memory.json --provider snowflake --account myorg-myaccount
 ```
 
-Configure in `~/.claude/settings.json`:
+Register it with Claude Code (`claude mcp add` stores it in `~/.claude.json`; use
+`--scope project` for a `.mcp.json` checked into a repository):
 
-```json
-{
-  "mcpServers": {
-    "zettel-memory": {
-      "command": "pixi",
-      "args": ["run", "-e", "mcp", "python", "-m",
-               "zettelkasten_memory.adapters.mcp_server",
-               "--persist", "/path/to/memory.json",
-               "--provider", "ollama"],
-      "cwd": "/path/to/zettelkasten-memory"
-    }
-  }
-}
+```bash
+claude mcp add --scope user --transport stdio zettel-memory -- \
+    pixi run --manifest-path /path/to/zettelkasten-memory/pixi.toml -e mcp \
+    python -m zettelkasten_memory.adapters.mcp_server \
+    --persist /path/to/memory.json --provider ollama
 ```
+
+Other MCP clients take the same command in their own config, e.g. Claude Desktop's
+`claude_desktop_config.json` (`{"mcpServers": {"zettel-memory": {"command": "pixi", "args":
+[...]}}}`) or a `[[mcp_servers]]` stdio entry in Vibe's `~/.vibe/config.toml`.
+
+For coding, `zettel install` is the simpler route: it registers the coding-agent server
+(memory per repository, a code index, briefings and checkpoints) with Claude Code and Vibe;
+see [agents.md](agents.md).
 
 Server flags:
 

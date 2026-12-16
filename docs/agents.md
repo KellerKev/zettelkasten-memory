@@ -35,6 +35,17 @@ added.
 The commands point at `.pixi/envs/agent/bin/zettel` by absolute path, so a hook doesn't pay
 pixi's start-up time. If you move the checkout, run `zettel install` again.
 
+## Day to day
+
+Work as usual: the briefing, recall, checkpoints and the code index are used by the agent
+through its skills. To steer it, say what you want in plain words: "remember that…",
+"remember globally that…", "what did we decide about…", "add a todo…", "checkpoint where we
+are". From the shell, `zettel brief`, `zettel recall`, `zettel remember`, `zettel stale` and
+`zettel status` show and change the same store.
+
+Outside code it works the same way: start the agent in any folder (research, writing,
+finances) and that folder is a project with its own memories, todos and checkpoints.
+
 ## Where memories go
 
 There is one store, `~/.zettel/memory.json`, encrypted with AES-256-GCM. It holds a namespace
